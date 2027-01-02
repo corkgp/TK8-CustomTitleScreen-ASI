@@ -1,11 +1,8 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
-#include <d3d12.h>
-#include <dxgi1_4.h>
 #include <shellapi.h>
 #include <winhttp.h>
-#include <wincodec.h>
 #include <intrin.h>
 
 #include <algorithm>
@@ -29,27 +26,15 @@
 #include <vector>
 
 #include "MinHook.h"
-#include "imgui.h"
-#include "imgui_impl_dx12.h"
-#include "imgui_impl_win32.h"
+#include "sdk.hpp"
+#include "signatures.hpp"
 
-#pragma warning(push)
-#pragma warning(disable : 4005 4309 4369)
-#include "SDK/Basic.hpp"
-#include "SDK/CoreUObject_classes.hpp"
-#include "SDK/Engine_classes.hpp"
-#include "SDK/Polaris_classes.hpp"
-#pragma warning(pop)
-
-#pragma comment(lib, "d3d12.lib")
-#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "winhttp.lib")
-#pragma comment(lib, "windowscodecs.lib")
-#pragma comment(lib, "ole32.lib")
 #pragma intrinsic(_ReturnAddress)
 
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 // ------------------------- Mod Metadata -------------------------
 
@@ -116,7 +101,6 @@ static std::wstring g_logPathW;
 static std::wstring g_dataDirW;
 static std::wstring g_presetsDirW;
 static std::wstring g_backupsDirW;
-static std::wstring g_overlayIniPathW;
 static std::mutex   g_logMutex;
 static std::mutex   g_diskWriteMutex;
 static auto         g_bootTime = std::chrono::steady_clock::now();
@@ -168,23 +152,6 @@ enum KeyModFlags : int {
 struct KeyBind {
     int vk = 0;
     int mods = MOD_NONE;
-};
-
-enum class BadgeAnchor : int {
-    BottomLeft = 0,
-    BottomRight = 1,
-    TopLeft = 2,
-    TopRight = 3,
-    Custom = 4
-};
-
-enum class StatusToastAnchor : int {
-    SameAsStartupBadge = 0,
-    BottomLeft = 1,
-    BottomRight = 2,
-    TopLeft = 3,
-    TopRight = 4,
-    Custom = 5
 };
 
 enum class ScopeMode : int {
@@ -262,9 +229,7 @@ struct Config {
     std::unordered_map<int32_t, CharacterSlotMemory> charSlotMemory; // Per-fighter last selected Custom/Shared slots
     std::unordered_map<std::string, CameraLightingProfile> camProfiles; // Keyed by "<fighterId>_<slotTag>_<00..06>" (e.g. "30_S26_00")
 
-    // Shortcuts (Open Menu is always enabled; all other hotkeys have enable toggles, enabled by default)
-    bool    keybindsConfigured = false;
-    KeyBind menuBind = { VK_F2, MOD_NONE };
+    // Shortcuts, each with its own on/off switch
     KeyBind cycleCameraBind = { VK_F2, MOD_LSHIFT };
     KeyBind toggleIdleBind = { VK_F2, MOD_LCTRL };
     KeyBind toggleHideUIBind = { VK_F2, MOD_LCTRL | MOD_LSHIFT };
@@ -281,18 +246,6 @@ struct Config {
     bool    enableNextCharBind = true;
     bool    enablePrevOutfitBind = true;
     bool    enableNextOutfitBind = true;
-
-    // Notifications (Startup Confirmation Badge & Status Toast, co-operating with other TK8 ASI mods)
-    bool showStartupBadge = true;
-    int  startupBadgeSeconds = 5;
-    int  badgeAnchor = static_cast<int>(BadgeAnchor::BottomLeft);
-    int  badgeCustomX = -1;
-    int  badgeCustomY = -1;
-    bool showStatusToast = true;
-    int  statusToastSeconds = 3;
-    int  statusToastAnchor = static_cast<int>(StatusToastAnchor::SameAsStartupBadge);
-    int  toastCustomX = -1;
-    int  toastCustomY = -1;
 
     // Auto-updater (GitHub Releases)
     bool        checkForUpdatesOnLaunch = true;
@@ -322,13 +275,20 @@ static MainMenuDisplayInfo GetMainMenuDisplayInfoCopy() {
 
 static std::atomic<bool> g_running{ true };
 static std::atomic<bool> g_shuttingDown{ false };
-static std::atomic<bool> g_menuOpen{ false };
-static std::atomic<bool> g_firstTimeSetupOpen{ false };
-static std::atomic<int>  g_rebindMode{ 0 }; // 0=None, 2=Menu, 3=CycleCamera, 4=ToggleIdle, 5=ToggleHideUI, 6=RollRandom, 7=PrevChar, 8=NextChar, 9=PrevOutfit, 10=NextOutfit
+static std::atomic<int>  g_rebindMode{ 0 }; // 0=None, 3=CycleCamera, 4=ToggleIdle, 5=ToggleHideUI, 6=RollRandom, 7=PrevChar, 8=NextChar, 9=PrevOutfit, 10=NextOutfit
 static std::atomic<int32_t> g_activeTitleFighterIdFast{ -1 };
 static std::atomic<int32_t> g_activeTitleSlotFast{ -1 };
 static std::atomic<int32_t> g_activeTitleCostumeTypeFast{ -1 };
 static std::atomic<bool> g_onTitleScreen{ false };
+// The Title Screen and the main menu are one scene. While our Options pages are open the main menu's scene is treated as
+// the Title Screen (g_onTitleScreen is set), so every change shows behind the menu; Ending puts the main menu's own back.
+enum class Preview { Off, On, Ending };
+static std::atomic<Preview> g_preview{ Preview::Off };
+static std::atomic<bool> g_previewWanted{ false };
+// The row of our Options page that is changing the picture, and until when the rest of the menu stays out of the way.
+static std::atomic<int> g_adjustRow{ 0 };
+static std::atomic<ULONGLONG> g_adjustUntilMs{ 0 };
+static bool OnRealTitleScreen() { return g_onTitleScreen.load(std::memory_order_acquire) && g_preview.load(std::memory_order_acquire) == Preview::Off; }
 static std::atomic<bool> g_transitioningToMainMenu{ false };
 static std::atomic<bool> g_hasEnteredMainMenuEver{ false };
 static std::atomic<bool> g_pendingFirstMainMenuCamBypass{ false };
@@ -341,7 +301,6 @@ static std::atomic<bool> g_pendingRollRandom{ false };
 static std::atomic<int>  g_pendingStepChar{ 0 };
 static std::atomic<int>  g_pendingStepOutfit{ 0 };
 static std::atomic<uint64_t> g_autoCycleLastActionMs{ 0 };
-static std::atomic<bool> g_showStartupBadgeFast{ true };
 static std::atomic<uintptr_t> g_gameImgBaseFast{ 0 };
 static std::atomic<uintptr_t> g_gameImgEndFast{ 0 };
 
@@ -455,7 +414,6 @@ static CameraLightingProfile& GetOrCreateCameraProfile(Config& cfg, int32_t figh
     const std::string key = MakeCamProfileKey(fighterId, slotTag, camIdx, cam00Variant);
     return cfg.camProfiles[key];
 }
-static std::atomic<bool> g_imguiWantTextInput{ false };
 static std::atomic<HWND> g_unrealHwnd{ nullptr };
 static std::atomic<DWORD> g_gameThreadId{ 0 };
 
@@ -480,23 +438,9 @@ static inline bool IsControlsLocked() {
         g_controlsLockedSwap.load(std::memory_order_acquire);
 }
 
-// Toast / Badge UI state
-static std::mutex        g_toastMutex;
-static std::string       g_toastText;
-static std::atomic<uint64_t> g_statusToastSeq{ 0 };
-static uint64_t          g_lastHandledToastSeq = 0;
-static bool              g_toastActive = false;
-static ULONGLONG         g_toastStartTick = 0;
-static ULONGLONG         g_badgeStartTick = 0;
-static bool              g_badgeExpired = false;
-static bool              g_wasMenuOpen = false;
-static bool              g_wasSetupOpen = false;
-static bool              g_wasUpdatePopupOpen = false;
-static bool              g_applyBadgeCustomPosOnce = true;
-static bool              g_badgePosDirty = false;
-static bool              g_applyToastCustomPosOnce = true;
-static bool              g_toastPosDirty = false;
-static std::string       g_pendingShellUrl;
+// What the last action did, for the log and for the menu to tell the player
+static std::mutex        g_messageMutex;
+static std::string       g_lastMessage;
 
 static std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -517,18 +461,15 @@ static std::wstring Utf8ToWide(const std::string& s) {
 }
 
 static void SyncFastAtomicsLocked(const Config& c) {
-    g_showStartupBadgeFast.store(c.showStartupBadge, std::memory_order_relaxed);
     g_hideTitleUIFast.store(c.hideTitleUI, std::memory_order_relaxed);
     g_blockTitleInputsFast.store(c.blockTitleInputs, std::memory_order_relaxed);
     g_ignoreUnfocusedInputsFast.store(c.ignoreUnfocusedInputs, std::memory_order_relaxed);
 }
 
-static void PushStatusToast(const std::string& msg) {
-    {
-        std::lock_guard<std::mutex> lock(g_toastMutex);
-        g_toastText = msg;
-    }
-    g_statusToastSeq.fetch_add(1, std::memory_order_release);
+static void Report(const std::string& msg) {
+    DebugLog("[INFO] %s", msg.c_str());
+    std::lock_guard<std::mutex> lock(g_messageMutex);
+    g_lastMessage = msg;
 }
 
 static uint64_t    g_activeSteamId64 = 0;
@@ -587,7 +528,6 @@ static void InitFilePaths() {
     g_dataDirW = dir + L"TekkenCustomTitleScreen\\";
     g_presetsDirW = g_dataDirW + L"Presets\\";
     g_backupsDirW = g_dataDirW + L"Backups\\";
-    g_overlayIniPathW = g_dataDirW + L"overlay.ini";
     const std::wstring legacyIni = dir + kIniFileName;
 
     g_activeSteamId64 = DetectActiveSteamId64();
@@ -668,48 +608,6 @@ static bool EnsureDirRecursive(const std::wstring& rawPath) {
     return true;
 }
 
-struct OverlayState {
-    bool  showOnLaunch = true;
-    bool  hasSavedPos = false;
-    float posX = 0.0f;
-    float posY = 0.0f;
-};
-
-static std::mutex        g_overlayStateMutex;
-static OverlayState      g_overlayState;
-static std::atomic<bool> g_overlayAutoShowConsumed{ false };
-
-static OverlayState GetOverlayStateCopy() {
-    std::lock_guard<std::mutex> lock(g_overlayStateMutex);
-    return g_overlayState;
-}
-
-static void SaveOverlayIni(const OverlayState& st) {
-    if (g_overlayIniPathW.empty()) return;
-    std::lock_guard<std::mutex> diskLock(g_diskWriteMutex);
-    EnsureDirRecursive(g_dataDirW);
-    const wchar_t* p = g_overlayIniPathW.c_str();
-    WriteIniInt(L"Overlay", L"ShowOnLaunch", st.showOnLaunch ? 1 : 0, p);
-    WriteIniInt(L"Overlay", L"HasSavedPos", st.hasSavedPos ? 1 : 0, p);
-    WriteIniFloat(L"Overlay", L"PosX", st.posX, p);
-    WriteIniFloat(L"Overlay", L"PosY", st.posY, p);
-}
-
-static void LoadOverlayIni() {
-    if (g_overlayIniPathW.empty()) return;
-    const wchar_t* p = g_overlayIniPathW.c_str();
-    if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) return;
-
-    OverlayState st;
-    st.showOnLaunch = GetPrivateProfileIntW(L"Overlay", L"ShowOnLaunch", 1, p) != 0;
-    st.hasSavedPos = GetPrivateProfileIntW(L"Overlay", L"HasSavedPos", 0, p) != 0;
-    st.posX = ReadIniFloat(L"Overlay", L"PosX", 0.0f, p);
-    st.posY = ReadIniFloat(L"Overlay", L"PosY", 0.0f, p);
-    {
-        std::lock_guard<std::mutex> lock(g_overlayStateMutex);
-        g_overlayState = st;
-    }
-}
 
 static void SaveConfigToDiskNow() {
     Config snap;
@@ -734,9 +632,6 @@ static void SaveConfigToDiskNow() {
     WriteIniInt(L"Settings", L"CharSortDesc", snap.charSortDesc ? 1 : 0, p);
 
     WriteIniInt(L"Settings", L"ConfigSchemaVersion", 8, p);
-    WriteIniInt(L"Settings", L"KeybindsConfigured", snap.keybindsConfigured ? 1 : 0, p);
-    WriteIniInt(L"Settings", L"MenuKey", snap.menuBind.vk, p);
-    WriteIniInt(L"Settings", L"MenuMods", snap.menuBind.mods, p);
     WriteIniInt(L"Settings", L"CycleCameraKey", snap.cycleCameraBind.vk, p);
     WriteIniInt(L"Settings", L"CycleCameraMods", snap.cycleCameraBind.mods, p);
     WriteIniInt(L"Settings", L"EnableCycleCameraKeybind", snap.enableCycleCameraBind ? 1 : 0, p);
@@ -804,16 +699,6 @@ static void SaveConfigToDiskNow() {
         writeStrSet(L"Favorites", L"Outfits", snap.favoriteOutfits);
     }
 
-    WriteIniInt(L"Overlay", L"ShowStartupBadge", snap.showStartupBadge ? 1 : 0, p);
-    WriteIniInt(L"Overlay", L"StartupBadgeSeconds", std::clamp(snap.startupBadgeSeconds, 1, 15), p);
-    WriteIniInt(L"Overlay", L"BadgeAnchor", snap.badgeAnchor, p);
-    WriteIniInt(L"Overlay", L"BadgePosX", snap.badgeCustomX, p);
-    WriteIniInt(L"Overlay", L"BadgePosY", snap.badgeCustomY, p);
-    WriteIniInt(L"Overlay", L"ShowStatusToast", snap.showStatusToast ? 1 : 0, p);
-    WriteIniInt(L"Overlay", L"StatusToastSeconds", std::clamp(snap.statusToastSeconds, 1, 15), p);
-    WriteIniInt(L"Overlay", L"StatusToastAnchor", snap.statusToastAnchor, p);
-    WriteIniInt(L"Overlay", L"StatusToastPosX", snap.toastCustomX, p);
-    WriteIniInt(L"Overlay", L"StatusToastPosY", snap.toastCustomY, p);
 
     for (const auto& kv : snap.camProfiles) {
         if (kv.first.empty()) continue;
@@ -908,17 +793,6 @@ static void LoadConfigFromDisk() {
         g_cfg.charSortDesc = GetPrivateProfileIntW(L"Settings", L"CharSortDesc", 0, p) != 0;
 
         const int schemaVer = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"ConfigSchemaVersion", 1, p));
-        g_cfg.keybindsConfigured = fileExists && (GetPrivateProfileIntW(L"Settings", L"KeybindsConfigured", 0, p) != 0);
-        const int savedMenuKey = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"MenuKey", -1, p));
-        const int savedMenuMods = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"MenuMods", MOD_NONE, p));
-        if (schemaVer < 2 && savedMenuKey == VK_F2 && savedMenuMods == MOD_LCTRL) {
-            g_cfg.menuBind.vk = VK_F2;
-            g_cfg.menuBind.mods = MOD_NONE;
-        }
-        else {
-            g_cfg.menuBind.vk = (savedMenuKey > 0) ? savedMenuKey : VK_F2;
-            g_cfg.menuBind.mods = (savedMenuKey > 0) ? savedMenuMods : MOD_NONE;
-        }
 
         const int savedCycleKey = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"CycleCameraKey", -1, p));
         const int savedCycleMods = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"CycleCameraMods", MOD_LSHIFT, p));
@@ -1026,17 +900,6 @@ static void LoadConfigFromDisk() {
             readStrSet(L"Favorites", L"Outfits", g_cfg.favoriteOutfits);
         }
 
-        g_cfg.showStartupBadge = GetPrivateProfileIntW(L"Overlay", L"ShowStartupBadge", 1, p) != 0;
-        g_cfg.startupBadgeSeconds = std::clamp<int>(static_cast<int>(GetPrivateProfileIntW(L"Overlay", L"StartupBadgeSeconds", 5, p)), 1, 15);
-        g_cfg.badgeAnchor = std::clamp<int>(GetPrivateProfileIntW(L"Overlay", L"BadgeAnchor", 0, p), 0, 4);
-        g_cfg.badgeCustomX = static_cast<int>(GetPrivateProfileIntW(L"Overlay", L"BadgePosX", -1, p));
-        g_cfg.badgeCustomY = static_cast<int>(GetPrivateProfileIntW(L"Overlay", L"BadgePosY", -1, p));
-        g_cfg.showStatusToast = GetPrivateProfileIntW(L"Overlay", L"ShowStatusToast", 1, p) != 0;
-        g_cfg.statusToastSeconds = std::clamp<int>(static_cast<int>(GetPrivateProfileIntW(L"Overlay", L"StatusToastSeconds", 3, p)), 1, 15);
-        g_cfg.statusToastAnchor = std::clamp<int>(GetPrivateProfileIntW(L"Overlay", L"StatusToastAnchor", 0, p), 0, 5);
-        g_cfg.toastCustomX = static_cast<int>(GetPrivateProfileIntW(L"Overlay", L"StatusToastPosX", -1, p));
-        g_cfg.toastCustomY = static_cast<int>(GetPrivateProfileIntW(L"Overlay", L"StatusToastPosY", -1, p));
-
         g_cfg.camProfiles.clear();
         if (fileExists) {
             std::vector<wchar_t> secBuf(65536, L'\0');
@@ -1096,9 +959,6 @@ static void LoadConfigFromDisk() {
         }
 
         SyncFastAtomicsLocked(g_cfg);
-        if (!g_cfg.keybindsConfigured) {
-            g_firstTimeSetupOpen.store(true, std::memory_order_release);
-        }
     }
 
     if (!fileExists) {
@@ -1679,16 +1539,6 @@ static int RestoreBackupSnapshot(const std::string& folderName, Config& cfgSnap)
 
 // ------------------------- Cross-ASI Slot & Mutex Coordination -------------------------
 
-static HANDLE     g_badgeSlotHandle = nullptr;
-static int        g_badgeSlotIndex = -1;
-static int        g_badgeSlotCorner = -1;
-static HANDLE     g_toastSlotHandle = nullptr;
-static int        g_toastSlotIndex = -1;
-static int        g_toastSlotCorner = -1;
-static HANDLE     g_setupSlotHandle = nullptr;
-static int        g_setupSlotIndex = -1;
-static HANDLE     g_updateSlotHandle = nullptr;
-static int        g_updateSlotIndex = -1;
 static std::mutex g_rebindLockMutex;
 static HANDLE     g_rebindLockHandle = nullptr;
 
@@ -1698,76 +1548,6 @@ static HANDLE OpenHookInitMutex() {
     return CreateMutexW(nullptr, FALSE, name);
 }
 
-static void ReleaseSlotHandle(HANDLE& h, int& idx, int& corner) {
-    if (h) {
-        CloseHandle(h);
-        h = nullptr;
-    }
-    idx = -1;
-    corner = -1;
-}
-
-static int AcquireSlotHandle(int corner, HANDLE& h, int& idx, int& cachedCorner) {
-    if (h && cachedCorner == corner && idx >= 0) return idx;
-    ReleaseSlotHandle(h, idx, cachedCorner);
-    const DWORD pid = GetCurrentProcessId();
-    for (int i = 0; i < 16; ++i) {
-        wchar_t evName[128]{};
-        std::swprintf(evName, 128, L"Local\\TK8_ASI_BadgeSlot_%lu_%d_%d", pid, corner, i);
-        SetLastError(0);
-        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, evName);
-        if (ev) {
-            if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                h = ev;
-                idx = i;
-                cachedCorner = corner;
-                return i;
-            }
-            CloseHandle(ev);
-        }
-    }
-    idx = 0;
-    cachedCorner = corner;
-    return 0;
-}
-
-static void ReleaseNamedSlot(HANDLE& h, int& idx) {
-    if (h) {
-        CloseHandle(h);
-        h = nullptr;
-    }
-    idx = -1;
-}
-
-static int AcquireNamedSlot(const wchar_t* prefix, HANDLE& h, int& idx) {
-    if (h && idx >= 0) return idx;
-    const DWORD pid = GetCurrentProcessId();
-    for (int i = 0; i < 16; ++i) {
-        wchar_t evName[128]{};
-        std::swprintf(evName, 128, L"Local\\TK8_ASI_%ls_%lu_%d", prefix, pid, i);
-        SetLastError(0);
-        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, evName);
-        if (ev) {
-            if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                h = ev;
-                idx = i;
-                return i;
-            }
-            CloseHandle(ev);
-        }
-    }
-    idx = 0;
-    return 0;
-}
-
-static void ReleaseBadgeSlot() { ReleaseSlotHandle(g_badgeSlotHandle, g_badgeSlotIndex, g_badgeSlotCorner); }
-static int  AcquireBadgeSlot(int corner) { return AcquireSlotHandle(corner, g_badgeSlotHandle, g_badgeSlotIndex, g_badgeSlotCorner); }
-static void ReleaseToastSlot() { ReleaseSlotHandle(g_toastSlotHandle, g_toastSlotIndex, g_toastSlotCorner); }
-static int  AcquireToastSlot(int corner) { return AcquireSlotHandle(corner, g_toastSlotHandle, g_toastSlotIndex, g_toastSlotCorner); }
-static void ReleaseSetupSlot() { ReleaseNamedSlot(g_setupSlotHandle, g_setupSlotIndex); }
-static int  AcquireSetupSlot() { return AcquireNamedSlot(L"SetupSlot", g_setupSlotHandle, g_setupSlotIndex); }
-static void ReleaseUpdateSlot() { ReleaseNamedSlot(g_updateSlotHandle, g_updateSlotIndex); }
-static int  AcquireUpdateSlot() { return AcquireNamedSlot(L"UpdateSlot", g_updateSlotHandle, g_updateSlotIndex); }
 
 // ------------------------- Event-Driven Save Folder Watcher -------------------------
 // Sleeps at 0% CPU via FindFirstChangeNotificationW on %LOCALAPPDATA%\TEKKEN 8\Saved\SaveGames\
@@ -1919,7 +1699,6 @@ struct UpdateInfo {
 
 static std::mutex             g_updateMutex;
 static UpdateInfo             g_updateInfo;
-static std::atomic<bool>      g_updatePopupOpen{ false };
 static std::atomic<bool>      g_updateWorkerRunning{ false };
 static std::atomic<bool>      g_updateInstalledInSession{ false };
 static std::atomic<uint64_t>  g_updateInfoVersion{ 1 };
@@ -2515,7 +2294,6 @@ static DWORD WINAPI UpdateCheckThread(LPVOID param) {
             g_updateInfo.totalBytes = 0;
             g_updateInfoVersion.fetch_add(1, std::memory_order_release);
         }
-        g_updatePopupOpen.store(true, std::memory_order_release);
     }
     else {
         std::lock_guard<std::mutex> lock(g_updateMutex);
@@ -2763,13 +2541,7 @@ static bool KeyBindMatches(const KeyBind& kb, int vk, int mods) {
 
 // ------------------------- Patch-Resistant UE5 Runtime Resolver -------------------------
 
-template <typename T>
-struct GObjectsPtrTraits { using PtrType = decltype(std::declval<T&>().operator->()); };
-
-template <typename T>
-struct GObjectsPtrTraits<T*> { using PtrType = T*; };
-
-using GObjectsPtr = typename GObjectsPtrTraits<decltype(SDK::UObject::GObjects)>::PtrType;
+using GObjectsPtr = SDK::FUObjectArray*;
 
 struct FChunkedArrayHeader {
     uintptr_t Objects;
@@ -2789,7 +2561,6 @@ struct FNamePoolHeader {
 
 static GObjectsPtr      g_gobjects = nullptr;
 static FNamePoolHeader* g_namePool = nullptr;
-static bool             g_gobjectsMatchedStatic = false;
 
 using ProcessEventFn = void(__fastcall*)(SDK::UObject*, SDK::UFunction*, void*);
 static ProcessEventFn oProcessEvent = nullptr;
@@ -2928,14 +2699,6 @@ static uintptr_t ScanWritableSections(size_t structSize, Predicate pred) {
 }
 
 static GObjectsPtr FindGObjects() {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-    const uintptr_t staticAddr = base + static_cast<uintptr_t>(SDK::Offsets::GObjects);
-    if (IsValidGObjectsCandidate(staticAddr)) {
-        g_gobjectsMatchedStatic = true;
-        return reinterpret_cast<GObjectsPtr>(staticAddr);
-    }
-
-    g_gobjectsMatchedStatic = false;
     const uintptr_t found = ScanWritableSections(sizeof(FChunkedArrayHeader), [](uintptr_t cur) {
         return IsValidGObjectsCandidate(cur, true);
         });
@@ -3045,14 +2808,12 @@ template <size_t N>
 static bool ObjNameEquals(const SDK::UObject* obj, const char(&literal)[N]) {
     if (!IsLikelyValidUObjectPtr(obj)) return false;
     if (g_namePool) return FNameEquals(obj->Name, literal, N - 1);
-    if (g_gobjectsMatchedStatic) return obj->GetName() == literal;
     return false;
 }
 
 static std::string GetObjNameSafe(const SDK::UObject* obj) {
     if (!IsLikelyValidUObjectPtr(obj)) return "<null>";
     if (g_namePool) return FNameToStdString(obj->Name);
-    if (g_gobjectsMatchedStatic) return obj->GetName();
     return "<unknown>";
 }
 
@@ -3161,7 +2922,7 @@ static void DumpFunctionParamsOnce(SDK::UFunction* fn, const char* tag) {
             fname.empty() ? "?" : fname.c_str(),
             prop->Offset,
             prop->ElementSize,
-            static_cast<unsigned long long>(prop->PropertyFlags));
+            0ull);
         summary += buf;
         ++count;
         field = field->Next;
@@ -3187,6 +2948,56 @@ static bool WriteProp(SDK::UObject* obj, const char* propName, const T& val) {
     return true;
 }
 
+static SDK::USkyLightComponent* SkyLightComponentOf(SDK::ASkyLight* sky) {
+    SDK::USkyLightComponent* c = nullptr;
+    ReadProp(sky, "LightComponent", c);
+    return c;
+}
+
+// The parts of a post process volume the mod uses. Offsets come from the game's own reflection data, looked up once.
+struct Ppv {
+    uint8_t* p;
+    struct Offsets { int32_t weight = -1, priority = -1, enabled = -1, bias = -1, biasOn = -1; uint8_t enabledBit = 1, biasBit = 1; };
+    static inline Offsets o;
+    static inline float nowhere = 0.0f;
+    static SDK::FField* Field(SDK::UStruct* st, const char* name) {
+        for (; IsLikelyValidUObjectPtr(st); st = st->SuperStruct)
+            for (SDK::FField* f = st->ChildProperties; IsLikelyValidPtr(f); f = f->Next)
+                if (FNameEqualsCI(f->Name, name, std::strlen(name))) return f;
+        return nullptr;
+    }
+    static void Resolve(SDK::UStruct* cls) {
+        auto at = [](SDK::FField* f) { return f ? static_cast<SDK::FProperty*>(f)->Offset : -1; };
+        Offsets n;
+        n.weight = at(Field(cls, "BlendWeight")); n.priority = at(Field(cls, "Priority"));
+        // A struct property names its struct, and a bool property its bit, at the same place: right after the common part
+        SDK::FField* s = Field(cls, "Settings");
+        for (int32_t extra = 0x60; s && extra <= 0xA0; extra += 8) {
+            auto* st = *reinterpret_cast<SDK::UStruct**>(reinterpret_cast<uint8_t*>(s) + extra);
+            if (!IsLiveObject(st) || !ObjNameEquals(st, "PostProcessSettings")) continue;
+            auto flag = [&](SDK::FField* f, int32_t base, int32_t& off, uint8_t& bit) {
+                if (const uint8_t* e = reinterpret_cast<uint8_t*>(f) + extra; f) { off = base + at(f) + e[1]; bit = e[2]; }
+            };
+            if (SDK::FField* b = Field(st, "AutoExposureBias")) n.bias = at(s) + at(b);
+            flag(Field(st, "bOverride_AutoExposureBias"), at(s), n.biasOn, n.biasBit);
+            flag(Field(cls, "bEnabled"), 0, n.enabled, n.enabledBit);
+            break;
+        }
+        DebugLog("[PPV] weight=0x%X priority=0x%X enabled=0x%X/%u bias=0x%X on=0x%X/%u", n.weight, n.priority, n.enabled, n.enabledBit, n.bias, n.biasOn, n.biasBit);
+        o = n;
+    }
+    explicit Ppv(SDK::UObject* ppv) : p(reinterpret_cast<uint8_t*>(ppv)) {
+        static const bool once = (Resolve(ppv->Class), true); (void)once;
+    }
+    float& at(int32_t off) const { return off < 0 ? (nowhere = 0.0f) : *reinterpret_cast<float*>(p + off); }
+    float& weight() const { return at(o.weight); }
+    float& priority() const { return at(o.priority); }
+    float& bias() const { return at(o.bias); }
+    bool enabled() const { return o.enabled >= 0 && (p[o.enabled] & o.enabledBit); }
+    bool biasOn() const { return o.biasOn >= 0 && (p[o.biasOn] & o.biasBit); }
+    void setBiasOn(bool on) const { if (o.biasOn >= 0) p[o.biasOn] = static_cast<uint8_t>(on ? p[o.biasOn] | o.biasBit : p[o.biasOn] & ~o.biasBit); }
+};
+
 // ------------------------- Dynamically Resolved UE5 Classes, CDOs & Functions -------------------------
 
 static SDK::UClass* g_clsTitleWidget = nullptr; // UPolarisUMGTitle
@@ -3208,6 +3019,7 @@ static SDK::UFunction* g_fnMakeSoftObjectPath = nullptr;
 static SDK::UFunction* g_fnConvSoftObjToRef = nullptr;
 static SDK::UFunction* g_fnLoadAssetBlocking = nullptr;
 static SDK::UFunction* g_fnConvTextToString = nullptr;
+static SDK::UFunction* g_fnConvStringToText = nullptr;
 static SDK::UFunction* g_fnGetLocalizeText = nullptr;
 static SDK::UFunction* g_fnGetCharStrId = nullptr;
 static SDK::UFunction* g_fnGetStringFighterId = nullptr;
@@ -3433,7 +3245,7 @@ static void SetIdleTimeoutPatchEnabled(bool preventIdle) {
 // Dynamic 2-byte patch on Tekken 8's Title Screen input-polling loop (`test al, al; jne <startGame>`).
 // Blocks ALL game "Press Any Button" inputs (keyboard Enter/Space, mouse, Xbox/DualSense/fightstick)
 // cleanly when Block Title Screen Inputs is enabled, while unfocused with Ignore Inputs When Unfocused,
-// or while this overlay menu / first-time setup popup is open — without freezing the Title coroutine.
+// — without freezing the Title coroutine.
 static std::mutex g_titleInputPatchMutex;
 static uintptr_t  g_titleDecideJneAddr = 0;
 static uint8_t    g_titleDecideOrigBytes[2]{};
@@ -3463,14 +3275,12 @@ static void SetTitleInputBlockPatchEnabled(bool blockInput) {
 }
 
 static void UpdateEffectiveTitleInputBlock() {
-    const bool onTitle = g_onTitleScreen.load(std::memory_order_acquire);
-    const bool menuOpen = g_menuOpen.load(std::memory_order_acquire) ||
-        g_firstTimeSetupOpen.load(std::memory_order_acquire);
+    const bool onTitle = OnRealTitleScreen();
     const bool explicitBlock = g_blockTitleInputsFast.load(std::memory_order_acquire);
     const bool ignoreUnfocused = g_ignoreUnfocusedInputsFast.load(std::memory_order_acquire);
     const HWND gameHwnd = g_gameHwndFast.load(std::memory_order_acquire);
     const bool unfocused = (gameHwnd != nullptr && GetForegroundWindow() != gameHwnd);
-    const bool shouldBlock = onTitle && (menuOpen || explicitBlock || (ignoreUnfocused && unfocused));
+    const bool shouldBlock = onTitle && (explicitBlock || (ignoreUnfocused && unfocused));
     SetTitleInputBlockPatchEnabled(shouldBlock);
 }
 
@@ -4003,32 +3813,6 @@ static bool IsSlotPopulatedInMgr(const uint8_t* mgr, int32_t bankId, int32_t sub
     return false;
 }
 
-static bool CopySlotThumbnailJpeg(int32_t bankId, int32_t subSlot, std::vector<uint8_t>& outJpeg) {
-    outJpeg.clear();
-    if (!g_pathACustomSavesReady.load(std::memory_order_acquire) || !g_pathA.customizeMgrPtrAddr) return false;
-    if (bankId < 0 || bankId >= 64 || subSlot < 0 || subSlot >= kMaxCustomSlots) return false;
-    if (!IsReadableMemory(reinterpret_cast<const void*>(g_pathA.customizeMgrPtrAddr), 8)) return false;
-    const uint8_t* mgr = *reinterpret_cast<const uint8_t* const*>(g_pathA.customizeMgrPtrAddr);
-    if (!mgr) return false;
-
-    const size_t thumbSlotStride = static_cast<size_t>(g_pathA.fighterThumbStride) / 10;
-    if (thumbSlotStride <= 16) return false;
-    const uint8_t* tp = mgr + g_pathA.mgrThumbsOff +
-        static_cast<size_t>(bankId) * g_pathA.fighterThumbStride +
-        static_cast<size_t>(subSlot) * thumbSlotStride;
-    if (!IsReadableMemory(tp, 16)) return false;
-
-    uint32_t jpgLen = 0;
-    std::memcpy(&jpgLen, tp, sizeof(jpgLen));
-    if (jpgLen < 16 || jpgLen > thumbSlotStride - 4) return false;
-    if (tp[4] != 0xFF || tp[5] != 0xD8 || tp[6] != 0xFF) return false;
-    if (!IsReadableMemory(tp + 4, jpgLen)) return false;
-
-    outJpeg.assign(tp + 4, tp + 4 + jpgLen);
-    return true;
-}
-
-static std::atomic<bool>     g_thumbCacheDirty{ false };
 static std::atomic<uint64_t> g_lastCustomizeMgrFingerprint{ 0 };
 
 // Lightweight (~0.02 ms) read-only FNV-1a fingerprint over all 63 banks x 10 slots
@@ -4587,8 +4371,6 @@ static void PruneInvalidFavorites(const PathASlotIndex& idx) {
     }
 }
 
-static void ResolvePresetThumbMapMgr();
-
 static void InspectLoadedCustomizeSaveData(uint8_t* mgr) {
     if (!mgr) return;
 
@@ -4668,267 +4450,6 @@ static void InspectLoadedCustomizeSaveData(uint8_t* mgr) {
     DebugLog("[PATH_A_INDEX] Populated slots: %d personal slots across %d fighters | %d/%d shared slots filled",
         totalCustom, fightersWithCustom, idx.sharedFilledCount, kMaxSharedSlots);
 
-    ResolvePresetThumbMapMgr();
-}
-
-// ---- Native Preset (Default 01-04) Thumbnail Map (read-only MSVC std::map walker) ----
-// Tekken 8 stores exact per-character Default 01-04 thumbnail suffixes (e.g. lon_1p, lon_2p, lon_ranger, lon_sp01)
-// in a nested std::map<int32_t fighterId, std::map<int32_t costumeType, std::string>> at [mgr + 0x20].
-static uintptr_t g_presetThumbMgrAddr = 0;
-static bool      g_presetThumbMgrIsPtr = true; // true = dereference *addr, false = addr itself is mgr
-static uint32_t  g_presetThumbMgrAddOff = 0;
-static uintptr_t g_presetThumbGetterFn = 0;    // void*(*)(void* parent, int32_t idx)
-static int32_t   g_presetThumbGetterArg = 1;
-static bool      g_presetThumbMgrTried = false;
-
-static const uint8_t* SafeCallPresetThumbGetter(uintptr_t fnAddr, const void* parent, int32_t arg) {
-    using GetSubMgrFn = const uint8_t* (__fastcall*)(const void*, int32_t);
-    __try {
-        return reinterpret_cast<GetSubMgrFn>(fnAddr)(parent, arg);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
-static const uint8_t* RbTreeFindInt32(const uint8_t* sentinel, int32_t key) {
-    if (!sentinel || !IsReadableMemory(sentinel, 0x20)) return nullptr;
-    const uint8_t* cur = *reinterpret_cast<const uint8_t* const*>(sentinel + 0x08); // _Root
-    const uint8_t* best = sentinel;
-    int guard = 0;
-    while (cur && guard < 128 && IsReadableMemory(cur, 0x28)) {
-        if (cur[0x19] != 0) break; // _Isnil
-        int32_t k = 0;
-        std::memcpy(&k, cur + 0x20, 4);
-        if (k < key) {
-            cur = *reinterpret_cast<const uint8_t* const*>(cur + 0x10); // _Right
-        }
-        else {
-            best = cur;
-            cur = *reinterpret_cast<const uint8_t* const*>(cur + 0x00); // _Left
-        }
-        ++guard;
-    }
-    if (!best || best == sentinel || !IsReadableMemory(best, 0x30) || best[0x19] != 0) return nullptr;
-    int32_t bk = 0;
-    std::memcpy(&bk, best + 0x20, 4);
-    return (bk == key) ? best : nullptr;
-}
-
-static bool LookupPresetThumbSuffixSEH(const uint8_t* mgr, int32_t fighterId, int32_t costumeType, char* outBuf, size_t outCap) {
-    if (!mgr || !outBuf || outCap < 4) return false;
-    __try {
-        if (!IsReadableMemory(mgr + 0x20, 8)) return false;
-        const uint8_t* outerSent = *reinterpret_cast<const uint8_t* const*>(mgr + 0x20);
-        const uint8_t* outerNode = RbTreeFindInt32(outerSent, fighterId);
-        if (!outerNode || !IsReadableMemory(outerNode + 0x28, 8)) return false;
-        const uint8_t* innerMap = *reinterpret_cast<const uint8_t* const*>(outerNode + 0x28);
-        if (!innerMap || !IsReadableMemory(innerMap, 8)) return false;
-        const uint8_t* innerSent = *reinterpret_cast<const uint8_t* const*>(innerMap);
-        const uint8_t* innerNode = RbTreeFindInt32(innerSent, costumeType);
-        if (!innerNode || !IsReadableMemory(innerNode + 0x28, 0x20)) return false;
-
-        const uint8_t* s = innerNode + 0x28; // MSVC std::string
-        size_t len = 0, cap = 0;
-        std::memcpy(&len, s + 0x10, sizeof(len));
-        std::memcpy(&cap, s + 0x18, sizeof(cap));
-        if (len == 0 || len >= outCap || len > 120) return false;
-        const char* ptr = reinterpret_cast<const char*>(s);
-        if (cap >= 0x10) {
-            uintptr_t heapPtr = 0;
-            std::memcpy(&heapPtr, s, sizeof(heapPtr));
-            if (!heapPtr || !IsReadableMemory(reinterpret_cast<const void*>(heapPtr), len + 1)) return false;
-            ptr = reinterpret_cast<const char*>(heapPtr);
-        }
-        for (size_t i = 0; i < len; ++i) {
-            if (static_cast<unsigned char>(ptr[i]) < 0x20 || static_cast<unsigned char>(ptr[i]) >= 0x7F) return false;
-        }
-        std::memcpy(outBuf, ptr, len);
-        outBuf[len] = '\0';
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return false;
-}
-
-static std::string LookupPresetSlotThumbAssetPath(int32_t fighterId, int32_t presetIdx, const std::string& fighterCode, int32_t costumeTypeOverride = -1) {
-    if (!g_presetThumbMgrAddr || fighterCode.empty() || presetIdx < 0 || presetIdx >= kMaxPresets) return {};
-    const uint8_t* mgr = nullptr;
-    if (g_presetThumbMgrIsPtr) {
-        if (!IsReadableMemory(reinterpret_cast<const void*>(g_presetThumbMgrAddr), 8)) return {};
-        mgr = *reinterpret_cast<const uint8_t* const*>(g_presetThumbMgrAddr);
-    }
-    else {
-        mgr = reinterpret_cast<const uint8_t*>(g_presetThumbMgrAddr);
-    }
-    if (!mgr) return {};
-    if (g_presetThumbGetterFn) {
-        mgr = SafeCallPresetThumbGetter(g_presetThumbGetterFn, mgr, g_presetThumbGetterArg);
-        if (!mgr) return {};
-    }
-    mgr += g_presetThumbMgrAddOff;
-
-    static constexpr int32_t kDefaultCostumeTypes[kMaxPresets] = { 0, 1, 10, 20 };
-    auto isValidSuffix = [](const char* s) -> bool {
-        return s && s[0] != '\0' && !(s[0] == '-' && s[1] == '\0');
-        };
-    char suf[128]{};
-    bool ok = false;
-    if (costumeTypeOverride >= 0) {
-        ok = LookupPresetThumbSuffixSEH(mgr, fighterId, costumeTypeOverride, suf, sizeof(suf)) && isValidSuffix(suf);
-    }
-    if (!ok) {
-        const int32_t ct = kDefaultCostumeTypes[presetIdx];
-        if (ct != costumeTypeOverride) {
-            suf[0] = '\0';
-            ok = LookupPresetThumbSuffixSEH(mgr, fighterId, ct, suf, sizeof(suf)) && isValidSuffix(suf);
-        }
-    }
-    if (!ok && presetIdx == 3 && costumeTypeOverride != 30) {
-        suf[0] = '\0';
-        ok = LookupPresetThumbSuffixSEH(mgr, fighterId, 30, suf, sizeof(suf)) && isValidSuffix(suf);
-    }
-    if (!ok && presetIdx == 3 && costumeTypeOverride != 11) {
-        suf[0] = '\0';
-        ok = LookupPresetThumbSuffixSEH(mgr, fighterId, 11, suf, sizeof(suf)) && isValidSuffix(suf);
-    }
-    if (!ok || !isValidSuffix(suf)) return {};
-
-    const std::string texName = std::string("T_UI_CS_Character_Slot_") + suf;
-    return "/Game/UI/Rep_Texture/CS_Slot_Thumb/" + fighterCode + "/" + texName + "." + texName;
-}
-
-static void ResolvePresetThumbMapMgr() {
-    if (g_presetThumbMgrTried) return;
-    g_presetThumbMgrTried = true;
-
-    const uintptr_t imgBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imgBase);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(imgBase + dos->e_lfanew);
-    const uintptr_t imgEnd = imgBase + nt->OptionalHeader.SizeOfImage;
-    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
-    const WORD numSec = nt->FileHeader.NumberOfSections;
-
-    // 1. Find "T_UI_CS_Character_Slot_" in read-only data
-    uintptr_t strAddr = 0;
-    for (WORD si = 0; si < numSec && !strAddr; ++si) {
-        if ((sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
-        if ((sec[si].Characteristics & IMAGE_SCN_MEM_READ) == 0) continue;
-        const uintptr_t sStart = imgBase + sec[si].VirtualAddress;
-        const size_t sSize = sec[si].Misc.VirtualSize;
-        if (sStart < imgBase || sStart + sSize > imgEnd || sSize < 32) continue;
-        const uint8_t* data = reinterpret_cast<const uint8_t*>(sStart);
-        if (!IsReadableMemory(data, sSize)) continue;
-        for (size_t i = 0; i + 24 <= sSize; ++i) {
-            if (data[i] == 'T' && std::memcmp(data + i, "T_UI_CS_Character_Slot_", 23) == 0) {
-                strAddr = sStart + i;
-                break;
-            }
-        }
-    }
-    if (!strAddr) return;
-
-    // 2. Find first .text LEA xref and walk back to function prologue (48 89 5C 24 08)
-    uintptr_t builderFn = 0;
-    for (WORD si = 0; si < numSec && !builderFn; ++si) {
-        if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-        const uintptr_t sStart = imgBase + sec[si].VirtualAddress;
-        const size_t sSize = sec[si].Misc.VirtualSize;
-        const uint8_t* sb = reinterpret_cast<const uint8_t*>(sStart);
-        if (!IsReadableMemory(sb, sSize)) continue;
-        for (size_t i = 0; i + 7 <= sSize; ++i) {
-            if ((sb[i] != 0x48 && sb[i] != 0x4C) || sb[i + 1] != 0x8D || (sb[i + 2] & 0xC7) != 0x05) continue;
-            int32_t rel = 0;
-            std::memcpy(&rel, sb + i + 3, 4);
-            if (sStart + i + 7 + static_cast<intptr_t>(rel) != strAddr) continue;
-            const size_t fStart = FindFuncStartBackwards(sb, i, 0x100);
-            builderFn = sStart + fStart;
-            break;
-        }
-    }
-    if (!builderFn) return;
-
-    // 3. Find callers of builderFn and extract rcx (mgr singleton + optional addOff)
-    uintptr_t calls[16]{};
-    int nCalls = 0;
-    for (WORD si = 0; si < numSec && nCalls < 16; ++si) {
-        if (!(sec[si].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-        const uint8_t* sb = reinterpret_cast<const uint8_t*>(imgBase + sec[si].VirtualAddress);
-        const size_t sz = sec[si].Misc.VirtualSize;
-        nCalls += ScanTextForRel32Call(sb, sz, builderFn, calls + nCalls, 16 - nCalls);
-    }
-
-    for (int ci = 0; ci < nCalls && !g_presetThumbMgrAddr; ++ci) {
-        const uintptr_t ca = calls[ci];
-        if (ca <= imgBase + 0x40 || !IsReadableMemory(reinterpret_cast<const void*>(ca - 0x40), 0x48)) continue;
-        const uint8_t* bp = reinterpret_cast<const uint8_t*>(ca - 0x40);
-        for (int k = 0x39; k >= 0; --k) {
-            if (bp[k] == 0x48 && (bp[k + 1] == 0x8B || bp[k + 1] == 0x8D) && bp[k + 2] == 0x0D) {
-                int32_t disp = 0;
-                std::memcpy(&disp, bp + k + 3, 4);
-                const uintptr_t tgt = (ca - 0x40) + k + 7 + static_cast<intptr_t>(disp);
-                if (tgt >= imgBase && tgt + 8 <= imgEnd) {
-                    g_presetThumbMgrAddr = tgt;
-                    g_presetThumbMgrIsPtr = (bp[k + 1] == 0x8B);
-                    // Check for BA <imm32> (mov edx, arg) right before the global load
-                    for (int q = (k >= 8 ? k - 8 : 0); q + 5 <= k; ++q) {
-                        if (bp[q] == 0xBA) {
-                            int32_t arg = 1;
-                            std::memcpy(&arg, bp + q + 1, 4);
-                            if (arg >= 0 && arg <= 64) g_presetThumbGetterArg = arg;
-                            break;
-                        }
-                    }
-                    // Check for immediate CALL GetSubManager (E8 <rel32>) right after mov rcx, [rip+disp32]
-                    if (k + 12 <= 0x40 && bp[k + 7] == 0xE8) {
-                        int32_t crel = 0;
-                        std::memcpy(&crel, bp + k + 8, 4);
-                        const uintptr_t gfn = (ca - 0x40) + k + 12 + static_cast<intptr_t>(crel);
-                        if (gfn >= imgBase + 0x1000 && gfn < imgEnd && IsReadableMemory(reinterpret_cast<const void*>(gfn), 16)) {
-                            g_presetThumbGetterFn = gfn;
-                        }
-                    }
-                    else {
-                        for (int q = k + 7; q + 4 <= 0x40; ++q) {
-                            if (bp[q] == 0x48 && bp[q + 1] == 0x83 && bp[q + 2] == 0xC1) {
-                                g_presetThumbMgrAddOff = bp[q + 3];
-                                break;
-                            }
-                            if (bp[q] == 0x48 && bp[q + 1] == 0x81 && bp[q + 2] == 0xC1 && q + 7 <= 0x40) {
-                                std::memcpy(&g_presetThumbMgrAddOff, bp + q + 3, 4);
-                                break;
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    if (g_presetThumbMgrAddr) {
-        const std::string p1 = LookupPresetSlotThumbAssetPath(30, 0, "lon");
-        const std::string p2 = LookupPresetSlotThumbAssetPath(30, 1, "lon");
-        const std::string p3 = LookupPresetSlotThumbAssetPath(30, 2, "lon");
-        const std::string p4 = LookupPresetSlotThumbAssetPath(30, 3, "lon");
-        DebugLog("[PRESET_THUMB] Resolved mgr RVA=0x%llX (getterRVA=0x%llX arg=%d calls=%d) | lon P1=%s P2=%s P3=%s P4=%s",
-            static_cast<unsigned long long>(g_presetThumbMgrAddr - imgBase),
-            g_presetThumbGetterFn ? static_cast<unsigned long long>(g_presetThumbGetterFn - imgBase) : 0ull,
-            g_presetThumbGetterArg, nCalls,
-            p1.empty() ? "none" : p1.c_str(), p2.empty() ? "none" : p2.c_str(),
-            p3.empty() ? "none" : p3.c_str(), p4.empty() ? "none" : p4.c_str());
-    }
-    else {
-        DebugLog("[PRESET_THUMB] builderFn RVA=0x%llX had %d callers (no direct global rcx)",
-            static_cast<unsigned long long>(builderFn - imgBase), nCalls);
-        if (nCalls > 0 && calls[0] > imgBase + 0x40 && IsReadableMemory(reinterpret_cast<const void*>(calls[0] - 0x40), 0x48)) {
-            const uint8_t* bp = reinterpret_cast<const uint8_t*>(calls[0] - 0x40);
-            char hx[0x40 * 3 + 1]{};
-            for (int q = 0; q < 0x40; ++q) std::snprintf(hx + q * 3, 4, "%02X ", bp[q]);
-            DebugLog("[PRESET_THUMB]   caller0 RVA=0x%llX (-0x40): %s",
-                static_cast<unsigned long long>(calls[0] - imgBase), hx);
-        }
-    }
 }
 
 static bool SanitizeSelectedOutfitAgainstLoadedSlots(const char* triggerTag, bool allowReload) {
@@ -4994,7 +4515,7 @@ static bool SanitizeSelectedOutfitAgainstLoadedSlots(const char* triggerTag, boo
 static bool RefreshCustomizeSlotsIfChanged(bool force, bool showToast, const char* triggerTag) {
     if (!g_pathACustomSavesReady.load(std::memory_order_acquire) || !g_pathA.customizeMgrPtrAddr) {
         if (force && showToast) {
-            PushStatusToast("Custom slots are still loading...");
+            Report("Custom slots are still loading...");
         }
         return false;
     }
@@ -5010,7 +4531,6 @@ static bool RefreshCustomizeSlotsIfChanged(bool force, bool showToast, const cha
 
     InspectLoadedCustomizeSaveData(mgr);
     SanitizeSelectedOutfitAgainstLoadedSlots(triggerTag, /*allowReload=*/true);
-    g_thumbCacheDirty.store(true, std::memory_order_release);
 
     int totalPersonal = 0, totalShared = 0;
     {
@@ -5024,7 +4544,7 @@ static bool RefreshCustomizeSlotsIfChanged(bool force, bool showToast, const cha
     }
 
     const bool changed = (fp != prevFp);
-    DebugLog("[PATH_A_REFRESH] (%s) %s -> %d personal, %d/%d shared (thumb cache invalidated)",
+    DebugLog("[PATH_A_REFRESH] (%s) %s -> %d personal, %d/%d shared",
         triggerTag ? triggerTag : "unknown",
         changed ? "Detected slot changes" : "Manual refresh",
         totalPersonal, totalShared, kMaxSharedSlots);
@@ -5037,7 +4557,7 @@ static bool RefreshCustomizeSlotsIfChanged(bool force, bool showToast, const cha
         else {
             std::snprintf(buf, sizeof(buf), "Custom slots up to date (%d personal, %d shared)", totalPersonal, totalShared);
         }
-        PushStatusToast(buf);
+        Report(buf);
     }
     return changed;
 }
@@ -5529,6 +5049,7 @@ static void ResolveRuntimeRefsOnce() {
             }
             else if (ObjNameEquals(obj->Outer, "KismetTextLibrary")) {
                 if (ObjNameEquals(obj, "Conv_TextToString")) g_fnConvTextToString = static_cast<SDK::UFunction*>(obj);
+                else if (ObjNameEquals(obj, "Conv_StringToText")) g_fnConvStringToText = static_cast<SDK::UFunction*>(obj);
             }
             else if (ObjNameEquals(obj->Outer, "PolarisUMGFunctionLibrary")) {
                 if (ObjNameEquals(obj, "GetLocalizeText")) g_fnGetLocalizeText = static_cast<SDK::UFunction*>(obj);
@@ -5717,51 +5238,57 @@ static SDK::UFunction* FindFunctionOnStruct(SDK::UStruct* st, const char* funcNa
     return nullptr;
 }
 
-static SDK::UObject* LoadAssetByPath(const std::wstring& assetPathW) {
-    if (assetPathW.empty() || !g_cdoKismetSysLib || !g_fnMakeSoftObjectPath ||
-        !g_fnConvSoftObjToRef || !g_fnLoadAssetBlocking) {
+// A call frame for a UFunction whose parameters are filled in by name, so their layout never has to be known here.
+struct Frame {
+    SDK::UFunction* fn; alignas(16) uint8_t data[0x400]{};
+    explicit Frame(SDK::UFunction* f) : fn(f) {}
+    SDK::FProperty* param(const char* name) const {
+        for (SDK::FField* f = fn->ChildProperties; IsLikelyValidPtr(f); f = f->Next)
+            if (FNameEqualsCI(f->Name, name, std::strlen(name))) return static_cast<SDK::FProperty*>(f);
         return nullptr;
     }
+    void set(const char* name, const void* from, size_t size) {
+        if (auto* p = param(name); p && p->Offset + size <= sizeof(data)) std::memcpy(data + p->Offset, from, size);
+    }
+    template <class T> void set(const char* name, const T& v) { set(name, &v, sizeof(T)); }
+    std::vector<uint8_t> get(const char* name) const {
+        auto* p = param(name);
+        if (!p || p->ElementSize <= 0 || p->Offset + p->ElementSize > static_cast<int32_t>(sizeof(data))) return {};
+        return { data + p->Offset, data + p->Offset + p->ElementSize };
+    }
+};
 
-    struct MakeSoftPathParams {
-        SDK::FString         PathString;
-        SDK::FSoftObjectPath ReturnValue;
-        uint8_t              ExtraPad[0x20]{};
-    } p1{};
-    p1.PathString = SDK::FString(assetPathW.c_str());
-    InvokeRawPE(g_cdoKismetSysLib, g_fnMakeSoftObjectPath, &p1);
-
-    struct ConvSoftRefParams {
-        SDK::FSoftObjectPath              SoftObjectPath;
-        SDK::TSoftObjectPtr<SDK::UObject> ReturnValue;
-        uint8_t                           ExtraPad[0x20]{};
-    } p2{};
-    p2.SoftObjectPath = p1.ReturnValue;
-    InvokeRawPE(g_cdoKismetSysLib, g_fnConvSoftObjToRef, &p2);
-
-    struct LoadAssetParams {
-        SDK::TSoftObjectPtr<SDK::UObject> Asset;
-        SDK::UObject* ReturnValue;
-        uint8_t                           ExtraPad[0x20]{};
-    } p3{};
-    p3.Asset = p2.ReturnValue;
-    p3.ReturnValue = nullptr;
-    InvokeRawPE(g_cdoKismetSysLib, g_fnLoadAssetBlocking, &p3);
-
-    return IsLiveObject(p3.ReturnValue) ? p3.ReturnValue : nullptr;
+// softPtr: the bytes of a TSoftObjectPtr
+static SDK::UObject* LoadSoftObjectPtrBlocking(const void* softPtr, size_t size) {
+    if (!g_cdoKismetSysLib || !g_fnLoadAssetBlocking) return nullptr;
+    Frame f(g_fnLoadAssetBlocking);
+    f.set("Asset", softPtr, size);
+    InvokeRawPE(g_cdoKismetSysLib, g_fnLoadAssetBlocking, f.data);
+    const auto r = f.get("ReturnValue");
+    SDK::UObject* obj = r.size() == sizeof(void*) ? *reinterpret_cast<SDK::UObject* const*>(r.data()) : nullptr;
+    return IsLiveObject(obj) ? obj : nullptr;
 }
 
-static SDK::UObject* LoadSoftObjectPtrBlocking(const SDK::TSoftObjectPtr<SDK::UObject>& softPtr) {
-    if (!g_cdoKismetSysLib || !g_fnLoadAssetBlocking) return nullptr;
-    struct LoadAssetParams {
-        SDK::TSoftObjectPtr<SDK::UObject> Asset;
-        SDK::UObject* ReturnValue;
-        uint8_t                           ExtraPad[0x20]{};
-    } p3{};
-    p3.Asset = softPtr;
-    p3.ReturnValue = nullptr;
-    InvokeRawPE(g_cdoKismetSysLib, g_fnLoadAssetBlocking, &p3);
-    return IsLiveObject(p3.ReturnValue) ? p3.ReturnValue : nullptr;
+static SDK::UObject* LoadAssetByPath(const std::wstring& assetPathW) {
+    if (assetPathW.empty() || !g_cdoKismetSysLib || !g_fnMakeSoftObjectPath || !g_fnConvSoftObjToRef) return nullptr;
+    Frame make(g_fnMakeSoftObjectPath);
+    make.set("PathString", SDK::FString(assetPathW.c_str()));
+    InvokeRawPE(g_cdoKismetSysLib, g_fnMakeSoftObjectPath, make.data);
+    const auto path = make.get("ReturnValue");
+    Frame conv(g_fnConvSoftObjToRef);
+    conv.set("SoftObjectPath", path.data(), path.size());
+    InvokeRawPE(g_cdoKismetSysLib, g_fnConvSoftObjToRef, conv.data);
+    const auto soft = conv.get("ReturnValue");
+    return soft.empty() ? nullptr : LoadSoftObjectPtrBlocking(soft.data(), soft.size());
+}
+
+// Text the game's own screens can show
+static bool MakeText(const std::wstring& s, SDK::FText& out) {
+    if (!g_cdoKismetTextLib || !g_fnConvStringToText) return false;
+    struct { SDK::FString InString; SDK::FText ReturnValue; } p{ SDK::FString(s.c_str()), {} };
+    InvokeRawPE(g_cdoKismetTextLib, g_fnConvStringToText, &p);
+    out = p.ReturnValue;
+    return true;
 }
 
 static std::string CallConvTextToString(const SDK::FText& txt) {
@@ -5947,38 +5474,19 @@ static SDK::FRotator CallGetActorRotation(SDK::AActor* actor) {
 
 static void CallSetActorLocation(SDK::AActor* actor, const SDK::FVector& loc) {
     if (!IsLiveObject(actor) || !g_fnActorSetLoc) return;
-    struct {
-        SDK::FVector    NewLocation;
-        bool            bSweep;
-        uint8_t         Pad_19[7];
-        SDK::FHitResult SweepHitResult;
-        bool            bTeleport;
-        bool            ReturnValue;
-        uint8_t         Pad_10A[6];
-    } p{};
-    p.NewLocation = loc;
-    p.bSweep = false;
-    p.bTeleport = true;
-    InvokeRawPE(actor, g_fnActorSetLoc, &p);
+    Frame f(g_fnActorSetLoc);
+    f.set("NewLocation", loc);
+    f.set("bTeleport", true);
+    InvokeRawPE(actor, g_fnActorSetLoc, f.data);
 }
 
 static void CallSetActorLocationAndRotation(SDK::AActor* actor, const SDK::FVector& loc, const SDK::FRotator& rot) {
     if (!IsLiveObject(actor) || !g_fnActorSetLocRot) return;
-    struct {
-        SDK::FVector    NewLocation;
-        SDK::FRotator   NewRotation;
-        bool            bSweep;
-        uint8_t         Pad_31[7];
-        SDK::FHitResult SweepHitResult;
-        bool            bTeleport;
-        bool            ReturnValue;
-        uint8_t         Pad_122[6];
-    } p{};
-    p.NewLocation = loc;
-    p.NewRotation = rot;
-    p.bSweep = false;
-    p.bTeleport = true;
-    InvokeRawPE(actor, g_fnActorSetLocRot, &p);
+    Frame f(g_fnActorSetLocRot);
+    f.set("NewLocation", loc);
+    f.set("NewRotation", rot);
+    f.set("bTeleport", true);
+    InvokeRawPE(actor, g_fnActorSetLocRot, f.data);
 }
 
 static SDK::UCineCameraComponent* CallGetCineCameraComponent(SDK::AActor* cineCam) {
@@ -6454,8 +5962,8 @@ static void RefreshSceneActorCaches() {
             if (needSkyLight && !g_skyLightActor.IsAliveFast() && g_clsSkyLight && IsObjectA(obj, g_clsSkyLight)) {
                 auto* sky = static_cast<SDK::ASkyLight*>(obj);
                 g_skyLightActor.Set(sky);
-                if (IsLiveObject(sky->LightComponent)) {
-                    g_vanillaSkyLightIntensity = sky->LightComponent->Intensity;
+                if (IsLiveObject(SkyLightComponentOf(sky))) {
+                    ReadProp<float>(SkyLightComponentOf(sky), "Intensity", g_vanillaSkyLightIntensity);
                     g_hasSkyLightBaseline = true;
                     DebugLog("[SCENE] Cached SkyLight=%p (%s) vanillaIntensity=%.2f",
                         sky, GetObjNameSafe(sky).c_str(), g_vanillaSkyLightIntensity);
@@ -6544,8 +6052,8 @@ static void RestoreLightingAndSceneBaselines() {
     g_lastCamActorPtr = nullptr;
 
     if (auto* sky = g_skyLightActor.Resolve()) {
-        if (g_hasSkyLightBaseline && IsLiveObject(sky->LightComponent)) {
-            CallSkyLightSetIntensity(sky->LightComponent, g_vanillaSkyLightIntensity);
+        if (g_hasSkyLightBaseline && IsLiveObject(SkyLightComponentOf(sky))) {
+            CallSkyLightSetIntensity(SkyLightComponentOf(sky), g_vanillaSkyLightIntensity);
         }
     }
     for (auto& sm : g_smokeActors) {
@@ -6564,8 +6072,8 @@ static void RestoreLightingAndSceneBaselines() {
     }
     for (auto& pp : g_capturedPPVs) {
         if (auto* ppv = pp.actor.Resolve()) {
-            ppv->Settings.bOverride_AutoExposureBias = pp.baseOverride ? 1 : 0;
-            ppv->Settings.AutoExposureBias = pp.baseBias;
+            Ppv(ppv).setBiasOn(pp.baseOverride ? 1 : 0);
+            Ppv(ppv).bias() = pp.baseBias;
         }
     }
     g_capturedLights.clear();
@@ -6624,8 +6132,8 @@ static void CaptureActiveLightsAndPPVsForSeq(int seqNo) {
         if (g_capturedPPVsSeqNo >= 0) {
             for (auto& pp : g_capturedPPVs) {
                 if (auto* ppv = pp.actor.Resolve()) {
-                    ppv->Settings.bOverride_AutoExposureBias = pp.baseOverride ? 1 : 0;
-                    ppv->Settings.AutoExposureBias = pp.baseBias;
+                    Ppv(ppv).setBiasOn(pp.baseOverride ? 1 : 0);
+                    Ppv(ppv).bias() = pp.baseBias;
                 }
             }
         }
@@ -6643,11 +6151,11 @@ static void CaptureActiveLightsAndPPVsForSeq(int seqNo) {
                     SDK::APostProcessVolume* ppv = elems[i];
                     if (!IsLiveObject(ppv)) continue;
                     // Skip fade-to-black curtains (baseBias <= -9.0)
-                    if (ppv->Settings.bOverride_AutoExposureBias && ppv->Settings.AutoExposureBias <= -9.0f) continue;
+                    if (Ppv(ppv).biasOn() && Ppv(ppv).bias() <= -9.0f) continue;
                     CapturedPPV c{};
                     c.actor.Set(ppv);
-                    c.baseBias = ppv->Settings.AutoExposureBias;
-                    c.baseOverride = ppv->Settings.bOverride_AutoExposureBias != 0;
+                    c.baseBias = Ppv(ppv).bias();
+                    c.baseOverride = Ppv(ppv).biasOn() != 0;
                     g_capturedPPVs.push_back(c);
                     capturedFromSeqSelect = true;
                     DebugLog("[PPV] Captured (PostProcessVolume_ON[%d]) %s baseOverride=%d baseBias=%.3f",
@@ -6672,11 +6180,11 @@ static void CaptureActiveLightsAndPPVsForSeq(int seqNo) {
                     const bool matchGlobal = ObjNameEquals(obj, "GlobalPostProcessVolume");
                     if (matchSeq || matchGlobal) {
                         auto* ppv = static_cast<SDK::APostProcessVolume*>(obj);
-                        if (ppv->Settings.bOverride_AutoExposureBias && ppv->Settings.AutoExposureBias <= -9.0f) continue;
+                        if (Ppv(ppv).biasOn() && Ppv(ppv).bias() <= -9.0f) continue;
                         CapturedPPV c{};
                         c.actor.Set(ppv);
-                        c.baseBias = ppv->Settings.AutoExposureBias;
-                        c.baseOverride = ppv->Settings.bOverride_AutoExposureBias != 0;
+                        c.baseBias = Ppv(ppv).bias();
+                        c.baseOverride = Ppv(ppv).biasOn() != 0;
                         g_capturedPPVs.push_back(c);
                         DebugLog("[PPV] Captured (fallback) %s baseOverride=%d baseBias=%.3f",
                             GetObjNameSafe(ppv).c_str(), c.baseOverride ? 1 : 0, c.baseBias);
@@ -6688,6 +6196,7 @@ static void CaptureActiveLightsAndPPVsForSeq(int seqNo) {
 }
 
 static void ApplyLiveCameraAndLightingOverrides(int activeSeqNo) {
+    if (g_preview.load(std::memory_order_acquire) == Preview::Ending) { RestoreLightingAndSceneBaselines(); return; }
     const bool onTitle = g_onTitleScreen.load(std::memory_order_acquire);
     CameraLightingProfile prof{};
     int camIdx = 0;
@@ -6874,24 +6383,24 @@ static void ApplyLiveCameraAndLightingOverrides(int activeSeqNo) {
     for (auto& pp : g_capturedPPVs) {
         if (auto* ppv = pp.actor.Resolve()) {
             if (std::fabs(prof.sceneBrightness) > 0.001f) {
-                ppv->Settings.bOverride_AutoExposureBias = 1;
-                ppv->Settings.AutoExposureBias = pp.baseBias + prof.sceneBrightness;
+                Ppv(ppv).setBiasOn(1);
+                Ppv(ppv).bias() = pp.baseBias + prof.sceneBrightness;
             }
             else {
-                ppv->Settings.bOverride_AutoExposureBias = pp.baseOverride ? 1 : 0;
-                ppv->Settings.AutoExposureBias = pp.baseBias;
+                Ppv(ppv).setBiasOn(pp.baseOverride ? 1 : 0);
+                Ppv(ppv).bias() = pp.baseBias;
             }
         }
     }
 
     // 3. SkyLight Intensity (30.0 = Vanilla)
     if (auto* sky = g_skyLightActor.Resolve()) {
-        if (IsLiveObject(sky->LightComponent)) {
+        if (IsLiveObject(SkyLightComponentOf(sky))) {
             if (std::fabs(prof.skyLightIntensity - 30.0f) > 0.05f) {
-                CallSkyLightSetIntensity(sky->LightComponent, prof.skyLightIntensity);
+                CallSkyLightSetIntensity(SkyLightComponentOf(sky), prof.skyLightIntensity);
             }
             else if (g_hasSkyLightBaseline) {
-                CallSkyLightSetIntensity(sky->LightComponent, g_vanillaSkyLightIntensity);
+                CallSkyLightSetIntensity(SkyLightComponentOf(sky), g_vanillaSkyLightIntensity);
             }
         }
     }
@@ -6960,10 +6469,9 @@ static bool ApplyMenuDataAssetForFighter(int32_t fighterId, SDK::UObject** outPo
         const int32_t poseOff = FindPropertyOffset(da->Class, "PoseAnimSequence");
         if (poseOff >= 0) {
             const uint8_t* ptr = reinterpret_cast<const uint8_t*>(da) + poseOff;
-            if (IsReadableMemory(ptr, sizeof(SDK::TSoftObjectPtr<SDK::UObject>))) {
-                SDK::TSoftObjectPtr<SDK::UObject> softPose{};
-                std::memcpy(&softPose, ptr, sizeof(softPose));
-                anim = LoadSoftObjectPtrBlocking(softPose);
+            const auto* prop = static_cast<SDK::FProperty*>(Ppv::Field(da->Class, "PoseAnimSequence"));
+            if (prop && prop->ElementSize > 0 && IsReadableMemory(ptr, prop->ElementSize)) {
+                anim = LoadSoftObjectPtrBlocking(ptr, prop->ElementSize);
                 DebugLog("[ASSET] PoseAnim from DA.PoseAnimSequence(%s) -> %p", code.c_str(), anim);
             }
         }
@@ -7144,23 +6652,23 @@ static void DumpTitleLightingState(const char* tag) {
         }
         else if (g_clsPostProcessVol && IsObjectA(obj, g_clsPostProcessVol)) {
             auto* ppv = static_cast<SDK::APostProcessVolume*>(obj);
-            if (ppv->bEnabled && ppv->BlendWeight > 0.001f) {
+            if (Ppv(ppv).enabled() && Ppv(ppv).weight() > 0.001f) {
                 char b[160]{};
                 std::snprintf(b, sizeof(b), "%s(w=%.2f,ov=%d,bias=%.2f)",
-                    GetObjNameSafe(obj).c_str(), ppv->BlendWeight,
-                    ppv->Settings.bOverride_AutoExposureBias ? 1 : 0,
-                    ppv->Settings.AutoExposureBias);
+                    GetObjNameSafe(obj).c_str(), Ppv(ppv).weight(),
+                    Ppv(ppv).biasOn() ? 1 : 0,
+                    Ppv(ppv).bias());
                 if (!ppvs.empty()) ppvs += " | ";
                 ppvs += b;
             }
-            if (ppv->Settings.bOverride_AutoExposureBias && ppv->Settings.AutoExposureBias <= -9.0f) {
+            if (Ppv(ppv).biasOn() && Ppv(ppv).bias() <= -9.0f) {
                 std::string pkg = (IsLiveObject(obj->Outer) && IsLiveObject(obj->Outer->Outer))
                     ? GetObjNameSafe(obj->Outer->Outer)
                     : (IsLiveObject(obj->Outer) ? GetObjNameSafe(obj->Outer) : "?");
                 char b[200]{};
                 std::snprintf(b, sizeof(b), "%s:%s(en=%d,w=%.2f,p=%.1f,bias=%.2f)",
                     pkg.c_str(), GetObjNameSafe(obj).c_str(),
-                    ppv->bEnabled ? 1 : 0, ppv->BlendWeight, ppv->Priority, ppv->Settings.AutoExposureBias);
+                    Ppv(ppv).enabled() ? 1 : 0, Ppv(ppv).weight(), Ppv(ppv).priority(), Ppv(ppv).bias());
                 if (!darkPpvs.empty()) darkPpvs += " | ";
                 darkPpvs += b;
             }
@@ -7813,7 +7321,7 @@ static void ResetOutfitSwapFade(bool clearFadePpv = false) {
         if (auto* sc = g_seqControlActor.Resolve()) {
             SDK::APostProcessVolume* fadePpv = nullptr;
             if (ReadProp<SDK::APostProcessVolume*>(sc, "FadePostProcessVolume", fadePpv) && IsLiveObject(fadePpv)) {
-                fadePpv->BlendWeight = 0.0f;
+                Ppv(fadePpv).weight() = 0.0f;
             }
         }
     }
@@ -7842,7 +7350,7 @@ static void TrackAndHideSwapCharActor(SDK::UObject* actor) {
 
 static void HideLiveTitleCharActorsForSwap() {
     if (!g_clsPolarisCharActor) return;
-    auto* arr = SDK::UObject::GObjects.GetTypedPtr();
+    auto* arr = g_gobjects;
     if (!arr) return;
     const int32_t count = arr->Num();
     for (int32_t i = 0; i < count; ++i) {
@@ -7863,7 +7371,7 @@ static void RevealSwapHiddenTitleCharActors(const char* reason) {
         }
     }
     if (g_clsPolarisCharActor) {
-        if (auto* arr = SDK::UObject::GObjects.GetTypedPtr()) {
+        if (auto* arr = g_gobjects) {
             const int32_t count = arr->Num();
             for (int32_t i = 0; i < count; ++i) {
                 SDK::UObject* obj = arr->GetByIndex(i);
@@ -8297,8 +7805,8 @@ static bool RollRandomTitleCharacterOnGameThread(bool triggerReload, bool showTo
     if (pool.empty()) {
         DebugLog("[RANDOM] Candidate pool empty (mode=%s, favOnly=%d) -> keeping current selection",
             isWhitelist ? "Whitelist" : "Blacklist", cfgSnap.randomizeFavoritesOnly ? 1 : 0);
-        if (showToastMsg && cfgSnap.showStatusToast) {
-            PushStatusToast(cfgSnap.randomizeFavoritesOnly
+        if (showToastMsg) {
+            Report(cfgSnap.randomizeFavoritesOnly
                 ? "Randomizer: No favorited characters/outfits matched!"
                 : "Randomizer: Candidate pool is empty!");
         }
@@ -8363,13 +7871,13 @@ static bool RollRandomTitleCharacterOnGameThread(bool triggerReload, bool showTo
     DebugLog("[RANDOM] Rolled fighter=%d (%s) outfit=%s cam=%d from weightedPool=%zu",
         pick.fighterId, GetFighterLabelById(pick.fighterId).c_str(), pick.slotTag.c_str(), pickedCam, pool.size());
 
-    if (showToastMsg && cfgSnap.showStatusToast) {
+    if (showToastMsg) {
         std::string toast = "Random: " + GetFighterLabelById(pick.fighterId) + " - " + GetOutfitSlotFriendlyName(pick.slotTag);
         if (pickedCam >= 0) {
             toast += " | ";
             toast += GetCameraDisplayLabel(pickedCam);
         }
-        PushStatusToast(toast);
+        Report(toast);
     }
     if (triggerReload) {
         g_pendingRefreshCharacter.store(true, std::memory_order_release);
@@ -8511,8 +8019,8 @@ static void StepCharacterOnGameThread(int delta, bool showToast, bool rollCamIfE
     g_pendingProbeSlots.store(true, std::memory_order_release);
     g_pendingRefreshCharacter.store(true, std::memory_order_release);
     RequestConfigSave();
-    if (showToast && cfgSnap.showStatusToast) {
-        PushStatusToast("Character: " + nextF.label);
+    if (showToast) {
+        Report("Character: " + nextF.label);
     }
 }
 
@@ -8590,16 +8098,14 @@ static void StepOutfitOnGameThread(int delta, bool showToast, bool rollCamIfEnab
     g_autoCycleLastActionMs.store(GetTickCount64(), std::memory_order_relaxed);
     g_pendingRefreshCharacter.store(true, std::memory_order_release);
     RequestConfigSave();
-    if (showToast && cfgSnap.showStatusToast) {
-        PushStatusToast("Outfit: " + GetOutfitSlotFriendlyName(nextO.tag));
+    if (showToast) {
+        Report("Outfit: " + GetOutfitSlotFriendlyName(nextO.tag));
     }
 }
 
 static void TickAutoCycleOnGameThread() {
     const uint64_t now = GetTickCount64();
-    const bool onTitle = g_onTitleScreen.load(std::memory_order_acquire);
-    const bool overlayOpen = g_menuOpen.load(std::memory_order_acquire) ||
-        g_firstTimeSetupOpen.load(std::memory_order_acquire);
+    const bool onTitle = OnRealTitleScreen();
     const bool busy = IsControlsLocked() ||
         g_asyncReload.active ||
         g_charLoadInFlight ||
@@ -8607,7 +8113,7 @@ static void TickAutoCycleOnGameThread() {
         (g_lightingSettleUntilMs != 0 && now < g_lightingSettleUntilMs) ||
         !g_rosterScanned ||
         !g_pathACustomSavesReady.load(std::memory_order_acquire);
-    if (!onTitle || overlayOpen || busy) {
+    if (!onTitle || busy) {
         g_autoCycleLastActionMs.store(now, std::memory_order_relaxed);
         return;
     }
@@ -8634,77 +8140,13 @@ static void TickAutoCycleOnGameThread() {
 
     g_autoCycleLastActionMs.store(now, std::memory_order_relaxed);
     if (cfgSnap.autoCycleMode == 1) {
-        StepOutfitOnGameThread(+1, cfgSnap.showStatusToast, /*rollCamIfEnabled=*/true);
+        StepOutfitOnGameThread(+1, /*showToast=*/true, /*rollCamIfEnabled=*/true);
     }
     else if (cfgSnap.autoCycleMode == 2) {
-        StepCharacterOnGameThread(+1, cfgSnap.showStatusToast, /*rollCamIfEnabled=*/true);
+        StepCharacterOnGameThread(+1, /*showToast=*/true, /*rollCamIfEnabled=*/true);
     }
     else {
-        RollRandomTitleCharacterOnGameThread(/*triggerReload=*/true, /*showToastMsg=*/cfgSnap.showStatusToast);
-    }
-}
-
-// ------------------------- UE5 UTexture2D Hover Preview Loader (Game Thread) -------------------------
-static std::mutex        g_ueTexReqMutex;
-static std::atomic<bool> g_ueTexReqPending{ false };
-static std::string       g_ueTexReqPath;
-static std::string       g_ueTexLoadedPath;
-static SDK::UObject* g_ueTexLoadedObj = nullptr;
-static uint32_t          g_ueTexLoadedW = 0;
-static uint32_t          g_ueTexLoadedH = 0;
-static uint64_t          g_ueTexLoadedMs = 0;
-static bool              g_ueTexLoadedFailed = false;
-static SDK::UFunction* g_fnTexGetSizeX = nullptr;
-static SDK::UFunction* g_fnTexGetSizeY = nullptr;
-
-static void TickUeTexturePreviewLoaderOnGameThread() {
-    if (!g_ueTexReqPending.load(std::memory_order_acquire)) return;
-    std::string reqPath;
-    {
-        std::lock_guard<std::mutex> lock(g_ueTexReqMutex);
-        if (g_ueTexReqPath.empty()) {
-            g_ueTexReqPending.store(false, std::memory_order_release);
-            return;
-        }
-        reqPath = g_ueTexReqPath;
-        g_ueTexReqPath.clear();
-        g_ueTexReqPending.store(false, std::memory_order_release);
-    }
-
-    SDK::UObject* obj = LoadAssetByPath(Utf8ToWide(reqPath));
-    if (!obj) {
-        DebugLog("[UE_THUMB] LoadAssetByPath returned null for: %s", reqPath.c_str());
-    }
-    uint32_t texW = 0, texH = 0;
-    if (obj && IsLiveObject(obj)) {
-        if ((!g_fnTexGetSizeX || !g_fnTexGetSizeY) && SDK::UObject::GObjects) {
-            const int32_t total = SDK::UObject::GObjects->Num();
-            for (int32_t i = 0; i < total && (!g_fnTexGetSizeX || !g_fnTexGetSizeY); ++i) {
-                SDK::UObject* o = SDK::UObject::GObjects->GetByIndex(i);
-                if (!IsLiveObject(o)) continue;
-                if (!g_fnTexGetSizeX && ObjNameEquals(o, "Blueprint_GetSizeX")) g_fnTexGetSizeX = static_cast<SDK::UFunction*>(o);
-                else if (!g_fnTexGetSizeY && ObjNameEquals(o, "Blueprint_GetSizeY")) g_fnTexGetSizeY = static_cast<SDK::UFunction*>(o);
-            }
-        }
-        if (g_fnTexGetSizeX && g_fnTexGetSizeY) {
-            struct { int32_t ReturnValue; uint8_t Pad[0x10]{}; } px{}, py{};
-            InvokeRawPE(obj, g_fnTexGetSizeX, &px);
-            InvokeRawPE(obj, g_fnTexGetSizeY, &py);
-            if (px.ReturnValue >= 32 && px.ReturnValue <= 4096 && py.ReturnValue >= 32 && py.ReturnValue <= 4096) {
-                texW = static_cast<uint32_t>(px.ReturnValue);
-                texH = static_cast<uint32_t>(py.ReturnValue);
-            }
-        }
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_ueTexReqMutex);
-        g_ueTexLoadedPath = reqPath;
-        g_ueTexLoadedObj = obj;
-        g_ueTexLoadedW = texW;
-        g_ueTexLoadedH = texH;
-        g_ueTexLoadedMs = GetTickCount64();
-        g_ueTexLoadedFailed = (obj == nullptr);
+        RollRandomTitleCharacterOnGameThread(/*triggerReload=*/true, /*showToastMsg=*/true);
     }
 }
 
@@ -8755,13 +8197,120 @@ static void UpdateControlsLockStateOnGameThread() {
     }
 }
 
+// The game only loads the main menu's character while "InMainMenu" says yes, and it says no in Options.
+static void* g_execInMainMenu = nullptr;
+static void hkExecInMainMenu(void* context, void* frame, bool* result) {
+    reinterpret_cast<void(*)(void*, void*, bool*)>(g_execInMainMenu)(context, frame, result);
+    if (result && g_preview.load(std::memory_order_acquire) != Preview::Off) *result = true;
+}
+
+static struct { int32_t fighter = -1, slot = -1, type = 55, seq = 1; std::string path; bool fromTitle = false, inMenu = false; ULONGLONG until = 0; } g_previewBack;
+
+static void TickPreviewOnGameThread() {
+    const bool wanted = g_previewWanted.load(std::memory_order_acquire);
+    const Preview state = g_preview.load(std::memory_order_acquire);
+    if (wanted && state != Preview::On) {
+        if (state == Preview::Off) {
+            if (g_onTitleScreen.load(std::memory_order_acquire)) return;
+            RefreshSceneActorCaches();
+            auto* cs = g_charSwitchActor.Resolve(); auto* sc = g_seqControlActor.Resolve(); auto* solo = g_soloCharBpActor.Resolve();
+            if (!cs || !sc || !solo || !CallSoloIsLoaded(solo)) return;      // Options opened elsewhere, or still loading: try again next tick
+            auto& b = g_previewBack;
+            ReadProp<int32_t>(cs, "Fighter ID", b.fighter); ReadProp<int32_t>(cs, "Customize Slot", b.slot);
+            ReadProp<int32_t>(cs, "Costume Type", b.type); b.path = ReadFStringPropSafe(cs, "Override Path");
+            ReadProp<int32_t>(sc, "SequenceNo", b.seq); ReadProp<bool>(sc, "bFromTitleSequence", b.fromTitle);
+            b.inMenu = g_inMainMenu.load(std::memory_order_acquire);
+            g_loadedTitleFighterId = g_activeSubLevelFighterId = b.fighter; g_loadedTitleSlot = b.slot; g_loadedTitleCostumeType = b.type;
+            g_lastActiveSeqNo.store(b.seq, std::memory_order_relaxed);
+            DebugLog("[PREVIEW] On. Main menu had fighter=%d slot=%d type=%d seq=%d", b.fighter, b.slot, b.type, b.seq);
+        }
+        g_capturedLightsSeqNo = g_capturedPPVsSeqNo = -999;
+        g_inMainMenu.store(false, std::memory_order_release);
+        g_onTitleScreen.store(true, std::memory_order_release);
+        g_preview.store(Preview::On, std::memory_order_release);
+        if (!g_execInMainMenu && g_fnSoloInMainMenu) {
+            g_execInMainMenu = g_fnSoloInMainMenu->ExecFunction;
+            g_fnSoloInMainMenu->ExecFunction = reinterpret_cast<void*>(&hkExecInMainMenu);
+        }
+        g_pendingRefreshCharacter.store(true, std::memory_order_release);    // loads the character, and its camera with it
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        if (g_cfg.scopeMode == static_cast<int>(ScopeMode::FollowMainMenuSettings)) g_pendingApplyCamera.store(true, std::memory_order_release);
+    }
+    else if (!wanted && state == Preview::On) {
+        const auto& b = g_previewBack;
+        g_preview.store(Preview::Ending, std::memory_order_release);
+        g_previewBack.until = GetTickCount64() + 12000ull;
+        g_pendingRefreshCharacter.store(false, std::memory_order_release); g_pendingApplyCamera.store(false, std::memory_order_release);
+        RestoreLightingAndSceneBaselines();
+        if (!g_asyncReload.active && IsSameCharacterAndCostume(g_loadedTitleFighterId, g_loadedTitleSlot, g_loadedTitleCostumeType, b.fighter, b.slot, b.type))
+            TriggerSequenceCameraChange(b.seq, false);
+        else TriggerCharacterReloadOnGameThread(b.fighter, b.slot, b.type, b.path, b.seq);
+        DebugLog("[PREVIEW] Ending: back to fighter=%d slot=%d type=%d seq=%d", b.fighter, b.slot, b.type, b.seq);
+    }
+    else if (state == Preview::Ending) {
+        const bool busy = g_asyncReload.active || g_charLoadInFlight || g_swapHideActive || g_cam00FixStage != Cam00FixStage::Idle;
+        if (busy && GetTickCount64() < g_previewBack.until) return;
+        ResetOutfitSwapFade(true);
+        if (auto* sc = g_seqControlActor.Resolve()) WriteProp<bool>(sc, "bFromTitleSequence", g_previewBack.fromTitle);
+        g_overrideNativeCostumeType.store(-1, std::memory_order_release);
+        g_overrideNativeCustomizeSlot.store(kNoSlotOverride, std::memory_order_release);
+        g_lightingSettleUntilMs = 0; g_overrodeCharacterOnTitle = false;
+        g_onTitleScreen.store(false, std::memory_order_release);
+        g_inMainMenu.store(g_previewBack.inMenu, std::memory_order_release);
+        g_preview.store(Preview::Off, std::memory_order_release);
+        DebugLog("[PREVIEW] Off%s", busy ? " (timed out)" : "");
+    }
+}
+
+static void SetWidgetOpacity(SDK::UObject* w, float opacity) {
+    auto* fn = IsLiveObject(w) ? FindFunctionOnStruct(w->Class, "SetRenderOpacity") : nullptr;
+    if (fn) InvokeRawPE(w, fn, &opacity);
+}
+static SDK::UObject* FindWidgetOnScreen(const char* className) {
+    for (int32_t i = 0, n = g_gobjects ? g_gobjects->Num() : 0; i < n; ++i) {
+        SDK::UObject* o = g_gobjects->GetByIndex(i);
+        if (!IsLikelyValidUObjectPtr(o) || !IsLikelyValidUObjectPtr(o->Class) || (static_cast<uint32_t>(o->Flags) & kDestroyedObjFlags) != 0 || o->IsDefaultObject()) continue;
+        if (FNameEquals(o->Class->Name, className, std::strlen(className)) && CallWidgetIsInViewport(o)) return o;
+    }
+    return nullptr;
+}
+
+// While a camera or light setting changes, only its row stays: the window, the other rows and Options' dimming fade out.
+static void TickMenuFadeOnGameThread() {
+    static SafeObjRef<SDK::UObject> window, options;
+    static float shown = 1.0f;
+    static ULONGLONG last = 0;
+    const ULONGLONG now = GetTickCount64();
+    const float target = now < g_adjustUntilMs.load(std::memory_order_acquire) && g_preview.load(std::memory_order_acquire) == Preview::On ? 0.0f : 1.0f;
+    const float step = static_cast<float>(std::min<ULONGLONG>(now - last, 50)) / 150.0f;
+    last = now;
+    if (shown == target) return;
+    if (shown == 1.0f) { window.Set(FindWidgetOnScreen("WBP_UI_OP_Setting_Win_C")); options.Set(FindWidgetOnScreen("WBP_UI_OP_C")); }
+    shown = target < shown ? std::max(target, shown - step) : std::min(target, shown + step);
+
+    SDK::UObject* part = nullptr;
+    if (auto* o = options.Resolve()) if (ReadProp<SDK::UObject*>(o, "BG_Black", part)) SetWidgetOpacity(part, shown);
+    auto* w = window.Resolve();
+    if (!w) return;
+    for (const char* name : { "BG_window", "BG_window_outline", "BG_window_shadow" })
+        if (ReadProp<SDK::UObject*>(w, name, part)) SetWidgetOpacity(part, shown);
+    if (!ReadProp<SDK::UObject*>(w, "ScrollBox_List", part) || !IsLiveObject(part)) return;
+    auto* childAt = FindFunctionOnStruct(part->Class, "GetChildAt");
+    for (int32_t i = 0; childAt && i < 64; ++i) {
+        struct { int32_t Index; int32_t pad; SDK::UObject* ReturnValue; } p{ i, 0, nullptr };
+        InvokeRawPE(part, childAt, &p);
+        if (!p.ReturnValue) break;
+        SetWidgetOpacity(p.ReturnValue, i == g_adjustRow.load(std::memory_order_relaxed) ? 1.0f : shown);
+    }
+}
+
 static void ProcessDeferredGameThreadActions() {
+    TickPreviewOnGameThread();
+    TickMenuFadeOnGameThread();
     {
         const bool onTitle = g_onTitleScreen.load(std::memory_order_acquire);
         TickPathACustomizeSaveLoader(true, onTitle);
     }
-
-    TickUeTexturePreviewLoaderOnGameThread();
 
     if (!g_rosterScanned) {
         DiscoverFightersOnGameThread();
@@ -9080,12 +8629,6 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
 
     ResolveRuntimeRefsOnce();
 
-    // Service hover preview texture loads on ANY screen (Title, Main Menu, Character Customization, Practice, Matches)
-    // via a cheap single atomic check so portraits/presets never stall when BP_SequenceControl is unloaded.
-    if (g_ueTexReqPending.load(std::memory_order_acquire)) {
-        TickUeTexturePreviewLoaderOnGameThread();
-    }
-
     // Event-driven save-folder watcher trigger: runs ONLY after Tekken 8 writes a save file (0% idle polling).
     if (g_pendingSaveWatcherRefresh.exchange(false, std::memory_order_acq_rel)) {
         RefreshCustomizeSlotsIfChanged(false, false, "SaveWatcher");
@@ -9112,6 +8655,7 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
         g_titleWidget.Set(obj);
 
         if (ObjNameEquals(func, "OnPlayAnimIn")) {
+            g_preview.store(Preview::Off, std::memory_order_release);
             g_sceneTransMode = SceneTransitionMode::None;
             ResetOutfitSwapFade(false);
             g_onTitleScreen.store(true, std::memory_order_release);
@@ -9122,13 +8666,6 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
             g_swapLockStartMs = GetTickCount64();
             g_controlsLockedSwap.store(true, std::memory_order_release);
             DebugLog("[TITLE] UPolarisUMGTitle::OnPlayAnimIn -> Title Screen ACTIVE");
-            if (!g_firstTimeSetupOpen.load(std::memory_order_acquire) &&
-                !g_overlayAutoShowConsumed.exchange(true, std::memory_order_acq_rel))
-            {
-                if (GetOverlayStateCopy().showOnLaunch) {
-                    g_menuOpen.store(true, std::memory_order_release);
-                }
-            }
             RefreshSceneActorCaches();
             SnapshotBootVanillaCharacterIfNeeded();
             if (g_lastActiveSeqNo.load(std::memory_order_relaxed) < 0) {
@@ -9174,9 +8711,7 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
             }
             if (cfgSnap.hideTitleUI) {
                 g_pendingApplyHideTitleUI.store(true, std::memory_order_release);
-                if (cfgSnap.showStatusToast) {
-                    PushStatusToast("Title Screen UI Hidden - Press [" + KeyBindToString(cfgSnap.toggleHideUIBind) + "] to restore");
-                }
+                Report("Title Screen UI hidden. Press [" + KeyBindToString(cfgSnap.toggleHideUIBind) + "] to show it again");
             }
         }
         else if (ObjNameEquals(func, "OnPlayAnimDecideOut")) {
@@ -9274,6 +8809,14 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
 
     // 2. UPolarisUMGMainMenu — Track Main Menu state
     if (g_clsMainMenuWidget && IsObjectA(obj, g_clsMainMenuWidget)) {
+        if (g_preview.load(std::memory_order_acquire) != Preview::Off) {
+            if (ObjNameEquals(func, "OnInitMenus")) g_preview.store(Preview::Off, std::memory_order_release);     // a new main menu
+            else {                                              // coming back from Options: the preview ends by itself
+                if (ObjNameEquals(func, "OnPlayInAnimation")) g_previewBack.inMenu = true;
+                else if (ObjNameEquals(func, "OnPlayOutAnimation")) g_previewBack.inMenu = false;
+                return false;
+            }
+        }
         if (ObjNameEquals(func, "OnPlayInAnimation") || ObjNameEquals(func, "OnInitMenus")) {
             ResetOutfitSwapFade(true);
             if (g_onTitleScreen.exchange(false, std::memory_order_acq_rel)) {
@@ -9628,6 +9171,13 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
             auto* p = reinterpret_cast<SeqParams*>(params);
             const int32_t origSeq = p->SequenceNo;
 
+            if (!g_syntheticReloadInProgress && g_preview.load(std::memory_order_acquire) != Preview::Off) {
+                g_previewBack.seq = g_camFixTargetSeqNo = origSeq;      // the main menu moved on: that is where it goes back to
+                DebugLog("[PREVIEW] Main menu asked for camera %d", origSeq);
+                if (g_preview.load(std::memory_order_acquire) == Preview::On) return true;
+                g_lastActiveSeqNo.store(origSeq, std::memory_order_relaxed);
+                return false;
+            }
             if (!g_syntheticReloadInProgress && g_onTitleScreen.load(std::memory_order_acquire)) {
                 Config cfgSnap;
                 {
@@ -9761,8 +9311,8 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
                                 {
                                     auto** elems = reinterpret_cast<SDK::APostProcessVolume**>(arr.Data);
                                     if (IsLiveObject(elems[0])) {
-                                        elems[0]->BlendWeight = 1.0f;
-                                        if (elems[0]->Priority < 1.0f) elems[0]->Priority = 1.0f;
+                                        Ppv(elems[0]).weight() = 1.0f;
+                                        if (Ppv(elems[0]).priority() < 1.0f) Ppv(elems[0]).priority() = 1.0f;
                                     }
                                 }
                             }
@@ -9811,7 +9361,7 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
         }
         else if (ObjNameEquals(func, "ReceiveTick")) {
             // Confirm Title Widget still in viewport (fallback safety check)
-            if (g_onTitleScreen.load(std::memory_order_relaxed)) {
+            if (OnRealTitleScreen()) {
                 if (auto* tw = g_titleWidget.Resolve()) {
                     if (!CallWidgetIsInViewport(tw)) {
                         g_onTitleScreen.store(false, std::memory_order_release);
@@ -9829,7 +9379,7 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
                 origPE(obj, func, params);
                 SDK::APostProcessVolume* fadePpv = nullptr;
                 if (ReadProp<SDK::APostProcessVolume*>(obj, "FadePostProcessVolume", fadePpv) && IsLiveObject(fadePpv)) {
-                    if (fadePpv->BlendWeight > 0.001f) fadePpv->BlendWeight = 0.0f;
+                    if (Ppv(fadePpv).weight() > 0.001f) Ppv(fadePpv).weight() = 0.0f;
                 }
                 WriteProp<float>(obj, "requestFadeBlendWeight", 0.0f);
                 return true;
@@ -9882,7 +9432,7 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
                     g_outfitFadeCurrentW = targetW;
                     SDK::APostProcessVolume* fadePpv = nullptr;
                     if (ReadProp<SDK::APostProcessVolume*>(obj, "FadePostProcessVolume", fadePpv) && IsLiveObject(fadePpv)) {
-                        fadePpv->BlendWeight = targetW;
+                        Ppv(fadePpv).weight() = targetW;
                     }
                     return true;
                 }
@@ -9920,8 +9470,8 @@ static bool OnCustomStartScreenProcessEventInner(SDK::UObject* obj, SDK::UFuncti
             {
                 auto** elems = reinterpret_cast<SDK::APostProcessVolume**>(arr.Data);
                 if (IsLiveObject(elems[0])) {
-                    elems[0]->BlendWeight = 1.0f;
-                    if (elems[0]->Priority < 1.0f) elems[0]->Priority = 1.0f;
+                    Ppv(elems[0]).weight() = 1.0f;
+                    if (Ppv(elems[0]).priority() < 1.0f) Ppv(elems[0]).priority() = 1.0f;
                 }
             }
             return true;
@@ -10002,27 +9552,16 @@ static bool ResolveProcessEventAddrUnsafe(void** outPeAddr) {
     if (!g_gobjects) g_gobjects = FindGObjects();
     if (!g_gobjects) return false;
     if (!g_namePool) g_namePool = FindFNamePool();
-    if (!g_namePool && !g_gobjectsMatchedStatic) return false;
+    if (!g_namePool) return false;
     if (g_gobjects->Num() <= 1000) return false;
 
-    SDK::UObject* firstObj = g_gobjects->GetByIndex(0);
-    if (!IsLikelyValidUObjectPtr(firstObj) || !IsReadableMemory(firstObj, sizeof(void*))) return false;
-
-    void** vtable = *reinterpret_cast<void***>(firstObj);
-    if (!vtable || !IsReadableMemory(vtable, (static_cast<size_t>(SDK::Offsets::ProcessEventIdx) + 1) * sizeof(void*)))
-        return false;
-
-    void* pe = vtable[SDK::Offsets::ProcessEventIdx];
-    if (!IsLikelyValidPtr(pe)) return false;
+    static const std::string bad = ResolveSignatures();
+    if (!bad.empty()) DebugLog("[BOOT] Signatures not found exactly once: %s", bad.c_str());
+    void* pe = reinterpret_cast<void*>(AddressOf("process_event"));
+    if (!pe) return false;
 
     *outPeAddr = pe;
-    if constexpr (kEnableLogging) {
-        char statusBuf[128]{};
-        std::snprintf(statusBuf, sizeof(statusBuf), "OK (GObjects:%s | Names:%s)",
-            g_gobjectsMatchedStatic ? "Static" : "AutoScan",
-            g_namePool ? "FNamePool" : "SDK");
-        DebugLog("[BOOT] Resolved UE5 Runtime: %s | PE=%p | NumObjects=%d", statusBuf, pe, g_gobjects->Num());
-    }
+    DebugLog("[BOOT] Resolved UE5 Runtime: PE=%p | NumObjects=%d", pe, g_gobjects->Num());
     return true;
 }
 
@@ -10034,45 +9573,6 @@ static bool TryResolveProcessEventAddrSEH(void** outPeAddr) {
         return false;
     }
 }
-
-// ------------------------- DirectX 12 + ImGui Overlay -------------------------
-
-using ExecuteCommandListsFn = void(__stdcall*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
-using PresentFn = HRESULT(__stdcall*)(IDXGISwapChain3*, UINT, UINT);
-using ResizeBuffersFn = HRESULT(__stdcall*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
-
-static ExecuteCommandListsFn oExecuteCommandLists = nullptr;
-static PresentFn             oPresent = nullptr;
-static ResizeBuffersFn       oResizeBuffers = nullptr;
-
-struct FrameCtx {
-    ID3D12CommandAllocator* allocator = nullptr;
-    ID3D12Resource* resource = nullptr;
-    D3D12_CPU_DESCRIPTOR_HANDLE rtv = {};
-    UINT64                      fenceValue = 0;
-};
-
-static std::recursive_mutex             g_dxMutex;
-static std::recursive_mutex             g_imguiMutex;
-static std::atomic<ID3D12Device*>       g_d3dDevice{ nullptr };
-static std::atomic<ID3D12CommandQueue*> g_cmdQueue{ nullptr };
-static std::atomic<bool>                g_imguiInit{ false };
-static std::atomic<WNDPROC>             oWndProc{ nullptr };
-
-static IDXGISwapChain3* g_swapChain = nullptr;
-static HWND                      g_imguiHwnd = nullptr;
-static ID3D12DescriptorHeap* g_rtvHeap = nullptr;
-static ID3D12DescriptorHeap* g_srvHeap = nullptr;
-static ID3D12GraphicsCommandList* g_cmdList = nullptr;
-static ID3D12Fence* g_fence = nullptr;
-static HANDLE                    g_fenceEvent = nullptr;
-static UINT64                    g_fenceValue = 0;
-static UINT                      g_numFramesInFlight = 0;
-static DXGI_FORMAT               g_rtvFormat = DXGI_FORMAT_UNKNOWN;
-static std::vector<FrameCtx>     g_frames;
-static bool                      g_recreateTargets = false;
-static bool                      g_reinitImGui = false;
-static int                       g_initTries = 0;
 
 static void OpenUrlAsync(const std::string& url) {
     if (url.empty()) return;
@@ -10088,3785 +9588,10 @@ static void OpenUrlAsync(const std::string& url) {
     else delete copy;
 }
 
-static void WaitForGpuIdle() {
-    ID3D12CommandQueue* queue = g_cmdQueue.load(std::memory_order_acquire);
-    if (!queue || !g_fence || !g_fenceEvent) return;
-    const UINT64 sig = ++g_fenceValue;
-    if (SUCCEEDED(queue->Signal(g_fence, sig))) {
-        if (g_fence->GetCompletedValue() < sig) {
-            if (SUCCEEDED(g_fence->SetEventOnCompletion(sig, g_fenceEvent))) {
-                WaitForSingleObject(g_fenceEvent, 2000);
-            }
-        }
-    }
-}
+#include "native_menu.hpp"
+#include "menu_pages.hpp"
 
-static void ReleaseRenderTargets() {
-    for (auto& f : g_frames) {
-        if (f.resource) { f.resource->Release(); f.resource = nullptr; }
-    }
-}
-
-static bool CreateRenderTargets(IDXGISwapChain3* swapChain) {
-    ID3D12Device* dev = g_d3dDevice.load(std::memory_order_acquire);
-    if (!dev || !swapChain || !g_rtvHeap) return false;
-    ReleaseRenderTargets();
-
-    const UINT rtvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    D3D12_CPU_DESCRIPTOR_HANDLE handle = g_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    for (UINT i = 0; i < g_frames.size(); ++i) {
-        if (FAILED(swapChain->GetBuffer(i, IID_PPV_ARGS(&g_frames[i].resource)))) {
-            ReleaseRenderTargets();
-            return false;
-        }
-        dev->CreateRenderTargetView(g_frames[i].resource, nullptr, handle);
-        g_frames[i].rtv = handle;
-        handle.ptr += rtvInc;
-    }
-    g_recreateTargets = false;
-    return true;
-}
-
-// ------------------------- DX12 + WIC Outfit Thumbnail Preview -------------------------
-
-static constexpr UINT kThumbRingSize = 4;
-static constexpr UINT kUeTexRingSize = 256;
-
-struct ThumbGpuSlot {
-    ID3D12Resource* tex = nullptr;
-    UINT                        width = 0;
-    UINT                        height = 0;
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{};
-};
-
-struct UeTexGpuSlot {
-    std::string                 key;
-    ID3D12Resource* tex = nullptr;
-    UINT                        width = 0;
-    UINT                        height = 0;
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{};
-};
-
-static ThumbGpuSlot g_thumbRing[kThumbRingSize]{};
-static UINT         g_thumbRingCursor = 0;
-static int          g_thumbActiveSlotIdx = -1;
-static int64_t      g_thumbCachedKey = -1; // (bankId << 8) | subSlot
-static bool         g_thumbCachedOk = false;
-
-static UeTexGpuSlot g_ueTexRing[kUeTexRingSize]{};
-static UINT         g_ueTexRingCursor = 0;
-static void* g_d3d12Tex2DVtbl = nullptr;
-
-struct D3D12ResChain {
-    bool   found = false;
-    int    hops = 0;
-    size_t offs[4]{};
-};
-static D3D12ResChain g_ueTexD3DChain{};
-
-static void ReleaseThumbnailPreviewTextures() {
-    for (UINT i = 0; i < kThumbRingSize; ++i) {
-        if (g_thumbRing[i].tex) {
-            g_thumbRing[i].tex->Release();
-            g_thumbRing[i].tex = nullptr;
-        }
-        g_thumbRing[i].width = 0;
-        g_thumbRing[i].height = 0;
-        g_thumbRing[i].gpuHandle.ptr = 0;
-    }
-    g_thumbRingCursor = 0;
-    g_thumbActiveSlotIdx = -1;
-    g_thumbCachedKey = -1;
-    g_thumbCachedOk = false;
-
-    for (UINT i = 0; i < kUeTexRingSize; ++i) {
-        if (g_ueTexRing[i].tex) {
-            g_ueTexRing[i].tex->Release();
-            g_ueTexRing[i].tex = nullptr;
-        }
-        g_ueTexRing[i].key.clear();
-        g_ueTexRing[i].width = 0;
-        g_ueTexRing[i].height = 0;
-        g_ueTexRing[i].gpuHandle.ptr = 0;
-    }
-    g_ueTexRingCursor = 0;
-}
-
-static DXGI_FORMAT MakeSrvFormatFromResourceFormat(DXGI_FORMAT fmt) {
-    switch (fmt) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_BC1_TYPELESS:      return DXGI_FORMAT_BC1_UNORM;
-    case DXGI_FORMAT_BC2_TYPELESS:      return DXGI_FORMAT_BC2_UNORM;
-    case DXGI_FORMAT_BC3_TYPELESS:      return DXGI_FORMAT_BC3_UNORM;
-    case DXGI_FORMAT_BC4_TYPELESS:      return DXGI_FORMAT_BC4_UNORM;
-    case DXGI_FORMAT_BC5_TYPELESS:      return DXGI_FORMAT_BC5_UNORM;
-    case DXGI_FORMAT_BC7_TYPELESS:      return DXGI_FORMAT_BC7_UNORM;
-    default:                            return fmt;
-    }
-}
-
-static bool IsSampledColorTextureDesc(const D3D12_RESOURCE_DESC& d, uint32_t expectedW, uint32_t expectedH) {
-    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
-    if (d.Flags != D3D12_RESOURCE_FLAG_NONE) return false;
-    switch (d.Format) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_BC1_TYPELESS:
-    case DXGI_FORMAT_BC1_UNORM:
-    case DXGI_FORMAT_BC1_UNORM_SRGB:
-    case DXGI_FORMAT_BC2_TYPELESS:
-    case DXGI_FORMAT_BC2_UNORM:
-    case DXGI_FORMAT_BC2_UNORM_SRGB:
-    case DXGI_FORMAT_BC3_TYPELESS:
-    case DXGI_FORMAT_BC3_UNORM:
-    case DXGI_FORMAT_BC3_UNORM_SRGB:
-    case DXGI_FORMAT_BC7_TYPELESS:
-    case DXGI_FORMAT_BC7_UNORM:
-    case DXGI_FORMAT_BC7_UNORM_SRGB:
-        break;
-    default:
-        return false;
-    }
-    if (expectedW > 0 && expectedH > 0) {
-        return d.Width == expectedW && d.Height == expectedH;
-    }
-    return d.Width >= 64 && d.Width <= 2048 && d.Height >= 64 && d.Height <= 2048;
-}
-
-static bool IsPlausibleHeapPtr(uintptr_t p, uintptr_t imgBase, uintptr_t imgEnd) {
-    if (p < 0x100000ull || p >= 0x00007FFFFFFFFFFFull || (p & 7ull) != 0) return false;
-    if (p >= imgBase && p < imgEnd) return false;
-    return true;
-}
-
-static ID3D12Resource* TryFollowD3D12ChainSEH(const void* root, const D3D12ResChain* c, void* expectedVtbl,
-    uint32_t expectedW, uint32_t expectedH, uintptr_t imgBase, uintptr_t imgEnd) {
-    if (!root || !c || !c->found || c->hops <= 0 || c->hops > 4 || !expectedVtbl) return nullptr;
-    __try {
-        uintptr_t cur = reinterpret_cast<uintptr_t>(root);
-        for (int h = 0; h < c->hops; ++h) {
-            if (!IsReadableMemory(reinterpret_cast<const void*>(cur + c->offs[h]), 8)) return nullptr;
-            cur = *reinterpret_cast<const uintptr_t*>(cur + c->offs[h]);
-            if (!IsPlausibleHeapPtr(cur, imgBase, imgEnd)) return nullptr;
-        }
-        if (!IsReadableMemory(reinterpret_cast<const void*>(cur), 8)) return nullptr;
-        if (*reinterpret_cast<void* const*>(cur) != expectedVtbl) return nullptr;
-        auto* res = reinterpret_cast<ID3D12Resource*>(cur);
-        if (IsSampledColorTextureDesc(res->GetDesc(), expectedW, expectedH)) {
-            return res;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return nullptr;
-}
-
-static ID3D12Resource* SearchD3D12ResourceRec(uintptr_t cur, int depth, int maxDepth, void* expectedVtbl,
-    uint32_t expectedW, uint32_t expectedH,
-    uintptr_t imgBase, uintptr_t imgEnd,
-    size_t* pathOffs, int* outHops, int* budget)
-{
-    if (*budget <= 0) return nullptr;
-    --(*budget);
-    if (!IsPlausibleHeapPtr(cur, imgBase, imgEnd) || !IsReadableMemory(reinterpret_cast<const void*>(cur), 8)) return nullptr;
-    if (depth > 0 && *reinterpret_cast<void* const*>(cur) == expectedVtbl) {
-        auto* res = reinterpret_cast<ID3D12Resource*>(cur);
-        if (IsSampledColorTextureDesc(res->GetDesc(), expectedW, expectedH)) {
-            *outHops = depth;
-            return res;
-        }
-        return nullptr;
-    }
-    if (depth >= maxDepth) return nullptr;
-    const size_t startOff = (depth == 0) ? 0x28 : 0x00;
-    const size_t scanEnd = (depth == 0) ? 0x240 : 0x160;
-    if (!IsReadableMemory(reinterpret_cast<const void*>(cur), scanEnd)) return nullptr;
-    for (size_t off = startOff; off + 8 <= scanEnd; off += 8) {
-        const uintptr_t next = *reinterpret_cast<const uintptr_t*>(cur + off);
-        if (!IsPlausibleHeapPtr(next, imgBase, imgEnd) || next == cur) continue;
-        pathOffs[depth] = off;
-        ID3D12Resource* hit = SearchD3D12ResourceRec(next, depth + 1, maxDepth, expectedVtbl,
-            expectedW, expectedH, imgBase, imgEnd, pathOffs, outHops, budget);
-        if (hit) return hit;
-        if (*budget <= 0) return nullptr;
-    }
-    return nullptr;
-}
-
-static ID3D12Resource* SearchD3D12ResourceSEH(const void* root, void* expectedVtbl,
-    uint32_t expectedW, uint32_t expectedH,
-    uintptr_t imgBase, uintptr_t imgEnd,
-    size_t* outOffs, int* outHops)
-{
-    __try {
-        for (int maxD = 1; maxD <= 4; ++maxD) {
-            int budget = 5000;
-            ID3D12Resource* hit = SearchD3D12ResourceRec(reinterpret_cast<uintptr_t>(root), 0, maxD, expectedVtbl,
-                expectedW, expectedH, imgBase, imgEnd, outOffs, outHops, &budget);
-            if (hit) return hit;
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return nullptr;
-}
-
-static void EnsureD3D12Tex2DVtblCaptured(ID3D12Device* dev) {
-    if (g_d3d12Tex2DVtbl || !dev) return;
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC td{};
-    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = 1;
-    td.Height = 1;
-    td.DepthOrArraySize = 1;
-    td.MipLevels = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    ID3D12Resource* tmp = nullptr;
-    if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&tmp))) && tmp)
-    {
-        g_d3d12Tex2DVtbl = *reinterpret_cast<void* const*>(tmp);
-        tmp->Release();
-    }
-}
-
-static bool IsExpectedTextureObjSEH(const SDK::UObject* obj, const char* expectedName, size_t expectedLen) {
-    if (!obj || !IsLikelyValidUObjectPtr(obj) || !g_gobjects) return false;
-    __try {
-        if (!IsReadableMemory(obj, sizeof(SDK::UObject))) return false;
-        const int32_t idx = obj->Index;
-        if (!IsUObjectAliveNoPE(obj, idx)) return false;
-        if (expectedName && expectedLen > 0) {
-            if (g_namePool) {
-                if (!FNameEquals(obj->Name, expectedName, expectedLen)) return false;
-            }
-            else if (g_gobjectsMatchedStatic) {
-                return false;
-            }
-        }
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-static bool TryGetResourceDescSEH(ID3D12Resource* res, D3D12_RESOURCE_DESC& outDesc) {
-    if (!res || !IsReadableMemory(res, 8)) return false;
-    __try {
-        outDesc = res->GetDesc();
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-static bool EnsureUeTexturePreview(const std::string& assetPath,
-    ImTextureID& outTexId, float& outW, float& outH)
-{
-    outTexId = static_cast<ImTextureID>(0);
-    outW = 0.0f;
-    outH = 0.0f;
-    if (assetPath.empty()) return false;
-
-    // 1. Check our standalone GPU SRV ring cache (completely owned by our mod)
-    for (UINT i = 0; i < kUeTexRingSize; ++i) {
-        if (g_ueTexRing[i].tex && g_ueTexRing[i].gpuHandle.ptr && g_ueTexRing[i].key == assetPath) {
-            outTexId = static_cast<ImTextureID>(g_ueTexRing[i].gpuHandle.ptr);
-            outW = static_cast<float>(g_ueTexRing[i].width);
-            outH = static_cast<float>(g_ueTexRing[i].height);
-            return true;
-        }
-    }
-
-    ID3D12Device* dev = g_d3dDevice.load(std::memory_order_acquire);
-    ID3D12CommandQueue* queue = g_cmdQueue.load(std::memory_order_acquire);
-    if (!dev || !queue || !g_srvHeap) return false;
-    EnsureD3D12Tex2DVtblCaptured(dev);
-    if (!g_d3d12Tex2DVtbl) return false;
-
-    std::string expectedObjName;
-    if (const size_t dotPos = assetPath.rfind('.'); dotPos != std::string::npos && dotPos + 1 < assetPath.size()) {
-        expectedObjName = assetPath.substr(dotPos + 1);
-    }
-    else if (const size_t slashPos = assetPath.rfind('/'); slashPos != std::string::npos && slashPos + 1 < assetPath.size()) {
-        expectedObjName = assetPath.substr(slashPos + 1);
-    }
-    auto isExpectedTextureObj = [&](SDK::UObject* obj) -> bool {
-        return IsExpectedTextureObjSEH(obj, expectedObjName.c_str(), expectedObjName.size());
-        };
-
-    // 2. Check if Game Thread has loaded this asset yet, otherwise request it
-    SDK::UObject* loadedObj = nullptr;
-    uint32_t expectedW = 0, expectedH = 0;
-    uint64_t loadedMs = 0;
-    bool alreadyFailed = false;
-    {
-        std::lock_guard<std::mutex> lock(g_ueTexReqMutex);
-        if (g_ueTexLoadedPath == assetPath) {
-            loadedObj = g_ueTexLoadedObj;
-            expectedW = g_ueTexLoadedW;
-            expectedH = g_ueTexLoadedH;
-            loadedMs = g_ueTexLoadedMs;
-            alreadyFailed = g_ueTexLoadedFailed;
-            if (!alreadyFailed && !isExpectedTextureObj(loadedObj)) {
-                // Previously copied, GC'd, or recycled by UE5 for another UObject -> re-request cleanly
-                g_ueTexLoadedPath.clear();
-                g_ueTexLoadedObj = nullptr;
-                g_ueTexReqPath = assetPath;
-                g_ueTexReqPending.store(true, std::memory_order_release);
-                return false;
-            }
-        }
-        else {
-            g_ueTexReqPath = assetPath;
-            g_ueTexReqPending.store(true, std::memory_order_release);
-            return false;
-        }
-    }
-    if (alreadyFailed || !isExpectedTextureObj(loadedObj)) return false;
-
-    // Give UE5's Render Thread / Copy Queue ~120 ms to finish uploading the texture into VRAM
-    const uint64_t elapsedMs = GetTickCount64() - loadedMs;
-    if (elapsedMs < 120) return false;
-
-    // Re-verify after the 120 ms wait in case UE5 GC recycled the UObject pointer during a character swap
-    if (!isExpectedTextureObj(loadedObj)) {
-        std::lock_guard<std::mutex> lock(g_ueTexReqMutex);
-        if (g_ueTexLoadedPath == assetPath) {
-            g_ueTexLoadedPath.clear();
-            g_ueTexLoadedObj = nullptr;
-            g_ueTexReqPath = assetPath;
-            g_ueTexReqPending.store(true, std::memory_order_release);
-        }
-        return false;
-    }
-
-    // 3. Resolve UE5's exact source ID3D12Resource* (must have Flags==0 and sampled color/BC format)
-    const uintptr_t imgBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imgBase);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(imgBase + dos->e_lfanew);
-    const uintptr_t imgEnd = imgBase + nt->OptionalHeader.SizeOfImage;
-
-    ID3D12Resource* srcRes = TryFollowD3D12ChainSEH(loadedObj, &g_ueTexD3DChain, g_d3d12Tex2DVtbl, expectedW, expectedH, imgBase, imgEnd);
-    if (!srcRes && (!g_ueTexD3DChain.found || elapsedMs >= 400)) {
-        size_t offs[4]{};
-        int hops = 0;
-        srcRes = SearchD3D12ResourceSEH(loadedObj, g_d3d12Tex2DVtbl, expectedW, expectedH, imgBase, imgEnd, offs, &hops);
-        if (srcRes) {
-            g_ueTexD3DChain.found = true;
-            g_ueTexD3DChain.hops = hops;
-            for (int h = 0; h < 4; ++h) g_ueTexD3DChain.offs[h] = offs[h];
-            D3D12_RESOURCE_DESC d{};
-            if (TryGetResourceDescSEH(srcRes, d)) {
-                DebugLog("[UE_THUMB] Resolved UTexture2D->ID3D12Resource chain: hops=%d offs=[0x%zX,0x%zX,0x%zX,0x%zX] (%llux%u mips=%u fmt=%u flags=0x%X exp=%ux%u)",
-                    hops, offs[0], offs[1], offs[2], offs[3],
-                    static_cast<unsigned long long>(d.Width), d.Height,
-                    static_cast<unsigned>(d.MipLevels), static_cast<unsigned>(d.Format), static_cast<unsigned>(d.Flags),
-                    expectedW, expectedH);
-            }
-        }
-    }
-    if (!srcRes) {
-        if (elapsedMs >= 1500) {
-            // Re-request cleanly if streaming/GC prevented GPU upload so hover never stays stuck blank
-            std::lock_guard<std::mutex> lock(g_ueTexReqMutex);
-            if (g_ueTexLoadedPath == assetPath) {
-                g_ueTexLoadedPath.clear();
-                g_ueTexLoadedObj = nullptr;
-                g_ueTexReqPath = assetPath;
-                g_ueTexReqPending.store(true, std::memory_order_release);
-            }
-        }
-        return false;
-    }
-
-    // 4. Allocate our OWN standalone committed Texture2D in VRAM and GPU-copy subresource 0 into it.
-    //    We NEVER alias or AddRef UE5's placed resource, so UE5 GC/heap reuse can never corrupt or crash ImGui.
-    D3D12_RESOURCE_DESC srcDesc{};
-    if (!TryGetResourceDescSEH(srcRes, srcDesc)) return false;
-    const DXGI_FORMAT srvFmt = MakeSrvFormatFromResourceFormat(srcDesc.Format);
-    if (srvFmt == DXGI_FORMAT_UNKNOWN || srcDesc.Width < 32 || srcDesc.Height < 32) return false;
-
-    D3D12_HEAP_PROPERTIES defaultHeap{};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC dstDesc{};
-    dstDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    dstDesc.Width = srcDesc.Width;
-    dstDesc.Height = srcDesc.Height;
-    dstDesc.DepthOrArraySize = 1;
-    dstDesc.MipLevels = 1;
-    dstDesc.Format = srvFmt;
-    dstDesc.SampleDesc.Count = 1;
-    dstDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-
-    ID3D12Resource* dstTex = nullptr;
-    if (FAILED(dev->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &dstDesc,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&dstTex))) || !dstTex)
-    {
-        return false;
-    }
-
-    ID3D12CommandAllocator* cpAlloc = nullptr;
-    ID3D12GraphicsCommandList* cpList = nullptr;
-    ID3D12Fence* cpFence = nullptr;
-    HANDLE cpEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-
-    bool copied = false;
-    if (cpEvent &&
-        SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cpAlloc))) &&
-        SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cpAlloc, nullptr, IID_PPV_ARGS(&cpList))) &&
-        SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cpFence))))
-    {
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-        dstLoc.pResource = dstTex;
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dstLoc.SubresourceIndex = 0;
-
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = srcRes;
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        srcLoc.SubresourceIndex = 0;
-
-        cpList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = dstTex;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        cpList->ResourceBarrier(1, &barrier);
-
-        if (SUCCEEDED(cpList->Close())) {
-            ID3D12CommandList* lists[] = { cpList };
-            queue->ExecuteCommandLists(1, lists);
-            if (SUCCEEDED(queue->Signal(cpFence, 1))) {
-                if (cpFence->GetCompletedValue() < 1) {
-                    cpFence->SetEventOnCompletion(1, cpEvent);
-                    WaitForSingleObject(cpEvent, 2000);
-                }
-                copied = (cpFence->GetCompletedValue() >= 1);
-            }
-        }
-    }
-
-    if (cpFence) cpFence->Release();
-    if (cpList)  cpList->Release();
-    if (cpAlloc) cpAlloc->Release();
-    if (cpEvent) CloseHandle(cpEvent);
-
-    const bool stillValidObj = isExpectedTextureObj(loadedObj);
-
-    // Release our temporary reference to UE5's UObject immediately
-    {
-        std::lock_guard<std::mutex> lock(g_ueTexReqMutex);
-        if (g_ueTexLoadedPath == assetPath) {
-            g_ueTexLoadedObj = nullptr;
-            if (!copied || !stillValidObj) {
-                g_ueTexLoadedPath.clear();
-            }
-        }
-    }
-
-    if (!copied || !stillValidObj) {
-        dstTex->Release();
-        return false;
-    }
-
-    // 5. Create SRV on OUR standalone dstTex in g_ueTexRing
-    const UINT slotIdx = g_ueTexRingCursor;
-    g_ueTexRingCursor = (g_ueTexRingCursor + 1) % kUeTexRingSize;
-
-    auto& slot = g_ueTexRing[slotIdx];
-    if (slot.tex) {
-        slot.tex->Release();
-        slot.tex = nullptr;
-    }
-
-    const UINT descIdx = 1 + kThumbRingSize + slotIdx;
-    const UINT incSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuH = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuH = g_srvHeap->GetGPUDescriptorHandleForHeapStart();
-    cpuH.ptr += static_cast<SIZE_T>(descIdx) * incSize;
-    gpuH.ptr += static_cast<UINT64>(descIdx) * incSize;
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-    srvDesc.Format = srvFmt;
-    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Texture2D.MostDetailedMip = 0;
-    srvDesc.Texture2D.MipLevels = 1;
-
-    dev->CreateShaderResourceView(dstTex, &srvDesc, cpuH);
-
-    slot.key = assetPath;
-    slot.tex = dstTex;
-    slot.width = static_cast<UINT>(srcDesc.Width);
-    slot.height = srcDesc.Height;
-    slot.gpuHandle = gpuH;
-
-    outTexId = static_cast<ImTextureID>(gpuH.ptr);
-    outW = static_cast<float>(slot.width);
-    outH = static_cast<float>(slot.height);
-    return true;
-}
-
-static bool DecodeJpegToRgbaWic(const uint8_t* jpgData, size_t jpgLen, UINT& outW, UINT& outH, std::vector<uint8_t>& outRgba) {
-    outW = 0;
-    outH = 0;
-    outRgba.clear();
-    if (!jpgData || jpgLen < 16) return false;
-
-    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool didCoInit = SUCCEEDED(hrCo);
-
-    IWICImagingFactory* factory = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (FAILED(hr) || !factory) {
-        hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    }
-    if (FAILED(hr) || !factory) {
-        if (didCoInit) CoUninitialize();
-        return false;
-    }
-
-    bool ok = false;
-    IWICStream* stream = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICFormatConverter* converter = nullptr;
-
-    if (SUCCEEDED(factory->CreateStream(&stream)) && stream &&
-        SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(jpgData), static_cast<DWORD>(jpgLen))) &&
-        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) && decoder &&
-        SUCCEEDED(decoder->GetFrame(0, &frame)) && frame)
-    {
-        UINT w = 0, h = 0;
-        if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 2048 && h <= 2048 &&
-            SUCCEEDED(factory->CreateFormatConverter(&converter)) && converter &&
-            SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
-        {
-            const UINT stride = w * 4;
-            outRgba.resize(static_cast<size_t>(stride) * h);
-            if (SUCCEEDED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(outRgba.size()), outRgba.data()))) {
-                outW = w;
-                outH = h;
-                ok = true;
-            }
-            else {
-                outRgba.clear();
-            }
-        }
-    }
-
-    if (converter) converter->Release();
-    if (frame)     frame->Release();
-    if (decoder)   decoder->Release();
-    if (stream)    stream->Release();
-    factory->Release();
-    if (didCoInit) CoUninitialize();
-    return ok;
-}
-
-static bool EnsureSlotThumbnailPreview(int32_t bankId, int32_t subSlot, ImTextureID& outTexId, float& outW, float& outH) {
-    outTexId = static_cast<ImTextureID>(0);
-    outW = 0.0f;
-    outH = 0.0f;
-    if (bankId < 0 || bankId >= 64 || subSlot < 0 || subSlot >= kMaxCustomSlots) return false;
-
-    if (g_thumbCacheDirty.exchange(false, std::memory_order_acq_rel)) {
-        g_thumbCachedKey = -1;
-        g_thumbCachedOk = false;
-    }
-
-    const int64_t key = (static_cast<int64_t>(bankId) << 8) | static_cast<int64_t>(subSlot);
-    if (key == g_thumbCachedKey) {
-        if (!g_thumbCachedOk || g_thumbActiveSlotIdx < 0 || g_thumbActiveSlotIdx >= static_cast<int>(kThumbRingSize)) return false;
-        const auto& s = g_thumbRing[g_thumbActiveSlotIdx];
-        if (!s.tex || !s.gpuHandle.ptr) return false;
-        outTexId = static_cast<ImTextureID>(s.gpuHandle.ptr);
-        outW = static_cast<float>(s.width);
-        outH = static_cast<float>(s.height);
-        return true;
-    }
-
-    g_thumbCachedKey = key;
-    g_thumbCachedOk = false;
-
-    ID3D12Device* dev = g_d3dDevice.load(std::memory_order_acquire);
-    ID3D12CommandQueue* queue = g_cmdQueue.load(std::memory_order_acquire);
-    if (!dev || !queue || !g_srvHeap) return false;
-
-    std::vector<uint8_t> jpgBytes;
-    if (!CopySlotThumbnailJpeg(bankId, subSlot, jpgBytes)) return false;
-
-    UINT w = 0, h = 0;
-    std::vector<uint8_t> rgba;
-    if (!DecodeJpegToRgbaWic(jpgBytes.data(), jpgBytes.size(), w, h, rgba)) return false;
-
-    const UINT rowPitch = (w * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
-    const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * h;
-
-    D3D12_HEAP_PROPERTIES defaultHeap{};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC texDesc{};
-    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texDesc.Width = w;
-    texDesc.Height = h;
-    texDesc.DepthOrArraySize = 1;
-    texDesc.MipLevels = 1;
-    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    texDesc.SampleDesc.Count = 1;
-    texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-
-    ID3D12Resource* texRes = nullptr;
-    if (FAILED(dev->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texRes))) || !texRes)
-    {
-        return false;
-    }
-
-    D3D12_HEAP_PROPERTIES uploadHeap{};
-    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC upDesc{};
-    upDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    upDesc.Width = uploadSize;
-    upDesc.Height = 1;
-    upDesc.DepthOrArraySize = 1;
-    upDesc.MipLevels = 1;
-    upDesc.Format = DXGI_FORMAT_UNKNOWN;
-    upDesc.SampleDesc.Count = 1;
-    upDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-    ID3D12Resource* uploadBuf = nullptr;
-    if (FAILED(dev->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuf))) || !uploadBuf)
-    {
-        texRes->Release();
-        return false;
-    }
-
-    void* mapped = nullptr;
-    D3D12_RANGE readRange{ 0, 0 };
-    if (SUCCEEDED(uploadBuf->Map(0, &readRange, &mapped)) && mapped) {
-        auto* dst = static_cast<uint8_t*>(mapped);
-        for (UINT y = 0; y < h; ++y) {
-            std::memcpy(dst + static_cast<size_t>(y) * rowPitch, rgba.data() + static_cast<size_t>(y) * w * 4, static_cast<size_t>(w) * 4);
-        }
-        uploadBuf->Unmap(0, nullptr);
-    }
-    else {
-        uploadBuf->Release();
-        texRes->Release();
-        return false;
-    }
-
-    ID3D12CommandAllocator* upAlloc = nullptr;
-    ID3D12GraphicsCommandList* upList = nullptr;
-    ID3D12Fence* upFence = nullptr;
-    HANDLE upEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-
-    bool uploaded = false;
-    if (upEvent &&
-        SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&upAlloc))) &&
-        SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, upAlloc, nullptr, IID_PPV_ARGS(&upList))) &&
-        SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upFence))))
-    {
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-        dstLoc.pResource = texRes;
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dstLoc.SubresourceIndex = 0;
-
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = uploadBuf;
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        srcLoc.PlacedFootprint.Offset = 0;
-        srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        srcLoc.PlacedFootprint.Footprint.Width = w;
-        srcLoc.PlacedFootprint.Footprint.Height = h;
-        srcLoc.PlacedFootprint.Footprint.Depth = 1;
-        srcLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
-
-        upList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
-
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = texRes;
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        upList->ResourceBarrier(1, &barrier);
-
-        if (SUCCEEDED(upList->Close())) {
-            ID3D12CommandList* lists[] = { upList };
-            queue->ExecuteCommandLists(1, lists);
-            if (SUCCEEDED(queue->Signal(upFence, 1))) {
-                if (upFence->GetCompletedValue() < 1) {
-                    upFence->SetEventOnCompletion(1, upEvent);
-                    WaitForSingleObject(upEvent, 2000);
-                }
-                uploaded = (upFence->GetCompletedValue() >= 1);
-            }
-        }
-    }
-
-    if (upFence) upFence->Release();
-    if (upList)  upList->Release();
-    if (upAlloc) upAlloc->Release();
-    if (upEvent) CloseHandle(upEvent);
-    uploadBuf->Release();
-
-    if (!uploaded) {
-        texRes->Release();
-        return false;
-    }
-
-    const UINT ringIdx = g_thumbRingCursor;
-    g_thumbRingCursor = (g_thumbRingCursor + 1) % kThumbRingSize;
-    if (g_thumbRing[ringIdx].tex) {
-        g_thumbRing[ringIdx].tex->Release();
-        g_thumbRing[ringIdx].tex = nullptr;
-    }
-
-    const UINT srvInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuH = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuH = g_srvHeap->GetGPUDescriptorHandleForHeapStart();
-    cpuH.ptr += static_cast<SIZE_T>(1 + ringIdx) * srvInc;
-    gpuH.ptr += static_cast<UINT64>(1 + ringIdx) * srvInc;
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Texture2D.MipLevels = 1;
-    dev->CreateShaderResourceView(texRes, &srvDesc, cpuH);
-
-    g_thumbRing[ringIdx].tex = texRes;
-    g_thumbRing[ringIdx].width = w;
-    g_thumbRing[ringIdx].height = h;
-    g_thumbRing[ringIdx].gpuHandle = gpuH;
-    g_thumbActiveSlotIdx = static_cast<int>(ringIdx);
-    g_thumbCachedOk = true;
-
-    outTexId = static_cast<ImTextureID>(gpuH.ptr);
-    outW = static_cast<float>(w);
-    outH = static_cast<float>(h);
-    return true;
-}
-
-static void ShutdownImGuiDX12() {
-    std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
-    ReleaseThumbnailPreviewTextures();
-    if (g_imguiInit.exchange(false, std::memory_order_acq_rel)) {
-        ImGui_ImplDX12_Shutdown();
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-    }
-    ReleaseRenderTargets();
-    for (auto& f : g_frames) {
-        if (f.allocator) { f.allocator->Release(); f.allocator = nullptr; }
-    }
-    g_frames.clear();
-    if (g_cmdList) { g_cmdList->Release();    g_cmdList = nullptr; }
-    if (g_rtvHeap) { g_rtvHeap->Release();    g_rtvHeap = nullptr; }
-    if (g_srvHeap) { g_srvHeap->Release();    g_srvHeap = nullptr; }
-    if (g_fence) { g_fence->Release();      g_fence = nullptr; }
-    if (g_fenceEvent) { CloseHandle(g_fenceEvent); g_fenceEvent = nullptr; }
-    g_swapChain = nullptr;
-    g_recreateTargets = false;
-    g_reinitImGui = false;
-}
-
-static bool InitImGuiDX12(IDXGISwapChain3* swapChain) {
-    if (g_initTries >= 12) return false;
-    ++g_initTries;
-
-    ID3D12Device* dev = g_d3dDevice.load(std::memory_order_acquire);
-    ID3D12CommandQueue* queue = g_cmdQueue.load(std::memory_order_acquire);
-    if (!dev || !queue || !swapChain) return false;
-
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if (FAILED(swapChain->GetDesc(&desc)) || !desc.OutputWindow || desc.BufferCount == 0) return false;
-
-    g_imguiHwnd = desc.OutputWindow;
-    g_gameHwndFast.store(g_imguiHwnd, std::memory_order_release);
-    g_swapChain = swapChain;
-    g_numFramesInFlight = desc.BufferCount;
-    g_rtvFormat = desc.BufferDesc.Format;
-
-    D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{};
-    rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvDesc.NumDescriptors = g_numFramesInFlight;
-    if (FAILED(dev->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&g_rtvHeap)))) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-
-    D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
-    srvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvDesc.NumDescriptors = 1 + kThumbRingSize + kUeTexRingSize;
-    srvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(dev->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(&g_srvHeap)))) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-
-    g_frames.resize(g_numFramesInFlight);
-    for (UINT i = 0; i < g_numFramesInFlight; ++i) {
-        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_frames[i].allocator)))) {
-            ShutdownImGuiDX12();
-            return false;
-        }
-    }
-
-    if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_frames[0].allocator, nullptr, IID_PPV_ARGS(&g_cmdList)))) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-    g_cmdList->Close();
-
-    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence)))) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-    g_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_fenceEvent || !CreateRenderTargets(swapChain)) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-
-    std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    ImGui::StyleColorsDark();
-
-    if (!ImGui_ImplWin32_Init(g_imguiHwnd)) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-
-#if IMGUI_VERSION_NUM >= 19160
-    ImGui_ImplDX12_InitInfo initInfo{};
-    initInfo.Device = dev;
-    initInfo.CommandQueue = queue;
-    initInfo.NumFramesInFlight = static_cast<int>(g_numFramesInFlight);
-    initInfo.RTVFormat = g_rtvFormat;
-    initInfo.SrvDescriptorHeap = g_srvHeap;
-    initInfo.LegacySingleSrvCpuDescriptor = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
-    initInfo.LegacySingleSrvGpuDescriptor = g_srvHeap->GetGPUDescriptorHandleForHeapStart();
-    if (!ImGui_ImplDX12_Init(&initInfo)) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-#else
-    if (!ImGui_ImplDX12_Init(dev, static_cast<int>(g_numFramesInFlight), g_rtvFormat, g_srvHeap,
-        g_srvHeap->GetCPUDescriptorHandleForHeapStart(),
-        g_srvHeap->GetGPUDescriptorHandleForHeapStart())) {
-        ShutdownImGuiDX12();
-        return false;
-    }
-#endif
-
-    g_imguiInit.store(true, std::memory_order_release);
-    DebugLog("[DX12] ImGui initialized cleanly (buffers=%u, fmt=%u)", g_numFramesInFlight, static_cast<unsigned>(g_rtvFormat));
-    return true;
-}
-
-// ------------------------- Overlay UI Rendering -------------------------
-
-static bool AnyOverlayUiOpen() {
-    return g_menuOpen.load(std::memory_order_relaxed) ||
-        g_firstTimeSetupOpen.load(std::memory_order_relaxed) ||
-        g_updatePopupOpen.load(std::memory_order_relaxed);
-}
-
-static void HelpMarker(const char* desc) {
-    ImGui::TextDisabled("(?)");
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-        ImGui::BeginTooltip();
-        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0f);
-        ImGui::TextUnformatted(desc);
-        ImGui::PopTextWrapPos();
-        ImGui::EndTooltip();
-    }
-}
-
-static void TextLink(const char* label, const char* url) {
-    const ImVec4 linkCol = ImVec4(0.40f, 0.72f, 1.00f, 1.00f);
-    const ImVec4 hoverCol = ImVec4(0.60f, 0.85f, 1.00f, 1.00f);
-
-    ImGui::TextColored(linkCol, "%s", label);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        const ImVec2 min = ImGui::GetItemRectMin();
-        const ImVec2 max = ImGui::GetItemRectMax();
-        ImGui::GetWindowDrawList()->AddLine(
-            ImVec2(min.x, max.y),
-            ImVec2(max.x, max.y),
-            ImGui::GetColorU32(hoverCol)
-        );
-        ImGui::BeginTooltip();
-        ImGui::TextUnformatted(url);
-        ImGui::EndTooltip();
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            g_pendingShellUrl = url;
-        }
-    }
-}
-
-static std::string FormatHeldModifiers(int mods) {
-    std::string s;
-    if (mods & (MOD_LCTRL | MOD_RCTRL))   s += "Ctrl + ";
-    if (mods & (MOD_LSHIFT | MOD_RSHIFT)) s += "Shift + ";
-    if (mods & (MOD_LALT | MOD_RALT))     s += "Alt + ";
-    return s;
-}
-
-static void PositionBadgeWindow(
-    const ImGuiIO& io,
-    BadgeAnchor anchor,
-    int slot,
-    float slotStride,
-    int& customX,
-    int& customY,
-    bool draggableNow,
-    bool& applyCustomPosOnce
-) {
-    constexpr float kMargin = 12.0f;
-    const float maxX = (std::max)(0.0f, io.DisplaySize.x - 40.0f);
-    const float maxY = (std::max)(0.0f, io.DisplaySize.y - 20.0f);
-    if (anchor == BadgeAnchor::Custom) {
-        if (customX < 0 || customY < 0) {
-            customX = static_cast<int>(kMargin);
-            customY = static_cast<int>(std::clamp(io.DisplaySize.y - 52.0f, kMargin, (std::max)(kMargin, maxY)));
-            applyCustomPosOnce = true;
-        }
-        if (!draggableNow || applyCustomPosOnce) {
-            const float cx = std::clamp(static_cast<float>(customX), 0.0f, maxX);
-            const float cy = std::clamp(static_cast<float>(customY), 0.0f, maxY);
-            ImGui::SetNextWindowPos(ImVec2(cx, cy), ImGuiCond_Always, ImVec2(0.0f, 0.0f));
-            applyCustomPosOnce = false;
-        }
-        return;
-    }
-
-    const float stackOffset = static_cast<float>(slot) * slotStride;
-    ImVec2 pos{};
-    ImVec2 pivot{};
-    switch (anchor) {
-    case BadgeAnchor::BottomLeft:
-        pos = ImVec2(kMargin, io.DisplaySize.y - kMargin - stackOffset);
-        pivot = ImVec2(0.0f, 1.0f);
-        break;
-    case BadgeAnchor::BottomRight:
-        pos = ImVec2(io.DisplaySize.x - kMargin, io.DisplaySize.y - kMargin - stackOffset);
-        pivot = ImVec2(1.0f, 1.0f);
-        break;
-    case BadgeAnchor::TopLeft:
-        pos = ImVec2(kMargin, kMargin + stackOffset);
-        pivot = ImVec2(0.0f, 0.0f);
-        break;
-    case BadgeAnchor::TopRight:
-        pos = ImVec2(io.DisplaySize.x - kMargin, kMargin + stackOffset);
-        pivot = ImVec2(1.0f, 0.0f);
-        break;
-    default:
-        break;
-    }
-    ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
-}
-
-struct ChangelogSegment {
-    bool isLink = false;
-    std::string text;
-    std::string url;
-};
-
-static std::vector<ChangelogSegment> ParseChangelogSegments(const std::string& raw) {
-    std::vector<ChangelogSegment> out;
-    size_t pos = 0;
-
-    while (pos < raw.size()) {
-        const size_t openBracket = raw.find('[', pos);
-        if (openBracket == std::string::npos) {
-            out.push_back({ false, raw.substr(pos), {} });
-            break;
-        }
-
-        const size_t closeBracket = raw.find(']', openBracket + 1);
-        if (closeBracket == std::string::npos) {
-            out.push_back({ false, raw.substr(pos), {} });
-            break;
-        }
-
-        const bool hasParen = (closeBracket + 1 < raw.size() && raw[closeBracket + 1] == '(');
-        const size_t closeParen = hasParen ? raw.find(')', closeBracket + 2) : std::string::npos;
-
-        if (!hasParen || closeParen == std::string::npos) {
-            out.push_back({ false, raw.substr(pos, closeBracket - pos + 1), {} });
-            pos = closeBracket + 1;
-            continue;
-        }
-
-        if (openBracket > pos) {
-            out.push_back({ false, raw.substr(pos, openBracket - pos), {} });
-        }
-
-        const std::string label = raw.substr(openBracket + 1, closeBracket - (openBracket + 1));
-        const std::string url = raw.substr(closeBracket + 2, closeParen - (closeBracket + 2));
-        if (!label.empty() && IsHttpOrHttpsUrl(url, kIsTestBuild)) {
-            out.push_back({ true, label, url });
-        }
-        else {
-            out.push_back({ false, raw.substr(openBracket, closeParen - openBracket + 1), {} });
-        }
-
-        pos = closeParen + 1;
-    }
-
-    return out;
-}
-
-static void DrawChangelogWithLinks(const std::string& rawChangelog, float wrapWidth) {
-    static std::string s_cachedRawChangelog;
-    static std::vector<ChangelogSegment> s_cachedSegments;
-    if (rawChangelog != s_cachedRawChangelog) {
-        s_cachedSegments = ParseChangelogSegments(rawChangelog);
-        s_cachedRawChangelog = rawChangelog;
-    }
-
-    const float maxRight = ImGui::GetCursorPosX() + wrapWidth;
-    const float leftPad = ImGui::GetStyle().WindowPadding.x;
-    int idCounter = 0;
-
-    for (const auto& seg : s_cachedSegments) {
-        if (!seg.isLink) {
-            const char* base = seg.text.data();
-            const size_t textLen = seg.text.size();
-            size_t lineStart = 0;
-            while (lineStart <= textLen) {
-                const size_t nl = seg.text.find('\n', lineStart);
-                const bool hasNewline = (nl != std::string::npos);
-                const size_t lineEnd = hasNewline ? nl : textLen;
-
-                size_t wordStart = lineStart;
-                while (wordStart < lineEnd) {
-                    size_t spacePos = seg.text.find(' ', wordStart);
-                    if (spacePos == std::string::npos || spacePos >= lineEnd) {
-                        spacePos = lineEnd;
-                    }
-                    else {
-                        ++spacePos;
-                    }
-
-                    const char* tokBegin = base + wordStart;
-                    const char* tokEnd = base + spacePos;
-                    const float tokenW = ImGui::CalcTextSize(tokBegin, tokEnd).x;
-                    if (ImGui::GetCursorPosX() > leftPad &&
-                        ImGui::GetCursorPosX() + tokenW > maxRight) {
-                        ImGui::NewLine();
-                    }
-
-                    ImGui::PushID(idCounter++);
-                    ImGui::TextUnformatted(tokBegin, tokEnd);
-                    ImGui::PopID();
-                    ImGui::SameLine(0.0f, 0.0f);
-
-                    wordStart = spacePos;
-                }
-
-                if (hasNewline) {
-                    ImGui::NewLine();
-                    lineStart = nl + 1;
-                }
-                else {
-                    break;
-                }
-            }
-        }
-        else {
-            const float linkW = ImGui::CalcTextSize(seg.text.c_str()).x;
-            if (ImGui::GetCursorPosX() > leftPad &&
-                ImGui::GetCursorPosX() + linkW > maxRight) {
-                ImGui::NewLine();
-            }
-
-            ImGui::PushID(idCounter++);
-            TextLink(seg.text.c_str(), seg.url.c_str());
-            ImGui::PopID();
-            ImGui::SameLine(0.0f, 0.0f);
-        }
-    }
-
-    ImGui::NewLine();
-}
-
-static void DrawGoldStar(ImVec2 c, float r) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImU32 col = IM_COL32(255, 210, 60, 255);
-    const float rInner = r * 0.42f;
-    ImVec2 pts[10];
-    for (int i = 0; i < 10; ++i) {
-        const float ang = -1.5707963f + static_cast<float>(i) * 0.6283185f;
-        const float rad = (i % 2 == 0) ? r : rInner;
-        pts[i] = ImVec2(c.x + std::cos(ang) * rad, c.y + std::sin(ang) * rad);
-    }
-    for (int i = 0; i < 10; ++i) {
-        dl->AddTriangleFilled(c, pts[i], pts[(i + 1) % 10], col);
-    }
-}
-
-static void DrawOverlayUI() {
-    ImGuiIO& io = ImGui::GetIO();
-    const bool menuOpen = g_menuOpen.load(std::memory_order_acquire);
-    const bool setupOpen = g_firstTimeSetupOpen.load(std::memory_order_relaxed);
-    const bool updatePopupOpen = g_updatePopupOpen.load(std::memory_order_relaxed);
-    const bool validDisplaySize = (io.DisplaySize.x >= 100.0f && io.DisplaySize.y >= 100.0f);
-    io.MouseDrawCursor = (menuOpen || setupOpen || updatePopupOpen);
-    const char* displayModTitle = kIsTestBuild
-        ? "Tekken 8 Custom Title Screen [TEST]"
-        : kModDisplayName;
-
-    const bool justOpened = (menuOpen && !g_wasMenuOpen);
-    if (menuOpen != g_wasMenuOpen) {
-        g_applyBadgeCustomPosOnce = true;
-        g_applyToastCustomPosOnce = true;
-        if (!menuOpen && (g_badgePosDirty || g_toastPosDirty)) {
-            RequestConfigSave();
-            g_badgePosDirty = false;
-            g_toastPosDirty = false;
-        }
-        g_wasMenuOpen = menuOpen;
-    }
-    g_wasSetupOpen = setupOpen;
-    g_wasUpdatePopupOpen = updatePopupOpen;
-
-    if (justOpened) {
-        g_pendingSaveWatcherRefresh.store(true, std::memory_order_release);
-    }
-
-    Config snap;
-    {
-        std::lock_guard<std::mutex> lock(g_cfgMutex);
-        snap = g_cfg;
-    }
-
-    const float slotStride = ImGui::GetTextLineHeight() + ImGui::GetStyle().WindowPadding.y * 2.0f + 8.0f;
-
-    // Consume new status toast event
-    const uint64_t currentToastSeq = g_statusToastSeq.load(std::memory_order_acquire);
-    if (currentToastSeq != g_lastHandledToastSeq) {
-        g_lastHandledToastSeq = currentToastSeq;
-        if (snap.showStatusToast) {
-            g_toastStartTick = GetTickCount64();
-            g_toastActive = true;
-            if (snap.statusToastAnchor == static_cast<int>(StatusToastAnchor::SameAsStartupBadge)) {
-                g_badgeExpired = true;
-            }
-        }
-    }
-
-    // 1. Startup confirmation badge (cooperative auto-stacking + draggable preview when menu is open)
-    float badgeAlpha = 1.0f;
-    if (snap.showStartupBadge && !g_badgeExpired) {
-        const ULONGLONG now = GetTickCount64();
-        if (g_badgeStartTick == 0) g_badgeStartTick = now;
-        const ULONGLONG totalMs = static_cast<ULONGLONG>(std::clamp(snap.startupBadgeSeconds, 1, 15)) * 1000ULL;
-        const ULONGLONG elapsed = now - g_badgeStartTick;
-        if (elapsed >= totalMs) {
-            g_badgeExpired = true;
-        }
-        else if (totalMs - elapsed < 1000ULL) {
-            badgeAlpha = static_cast<float>(totalMs - elapsed) / 1000.0f;
-        }
-    }
-
-    const bool toastSharesBadgePos = (snap.statusToastAnchor == static_cast<int>(StatusToastAnchor::SameAsStartupBadge));
-    const bool showBadgePreview = menuOpen && snap.showStartupBadge && !(g_toastActive && toastSharesBadgePos);
-    const bool showBadge = snap.showStartupBadge && (!g_badgeExpired || showBadgePreview);
-    if (showBadgePreview) badgeAlpha = 1.0f;
-
-    if (showBadge) {
-        const auto anchor = static_cast<BadgeAnchor>(snap.badgeAnchor);
-        const bool isCustom = (anchor == BadgeAnchor::Custom);
-        const bool draggableNow = isCustom && menuOpen;
-
-        int slot = 0;
-        if (isCustom) ReleaseBadgeSlot();
-        else slot = AcquireBadgeSlot(snap.badgeAnchor);
-
-        int badgeX = snap.badgeCustomX;
-        int badgeY = snap.badgeCustomY;
-        if (validDisplaySize) {
-            PositionBadgeWindow(io, anchor, slot, slotStride,
-                badgeX, badgeY, draggableNow, g_applyBadgeCustomPosOnce);
-            if (badgeX != snap.badgeCustomX || badgeY != snap.badgeCustomY) {
-                {
-                    std::lock_guard<std::mutex> lock(g_cfgMutex);
-                    g_cfg.badgeCustomX = badgeX;
-                    g_cfg.badgeCustomY = badgeY;
-                }
-                snap.badgeCustomX = badgeX;
-                snap.badgeCustomY = badgeY;
-            }
-        }
-
-        ImGuiWindowFlags badgeFlags =
-            ImGuiWindowFlags_NoDecoration |
-            ImGuiWindowFlags_AlwaysAutoResize |
-            ImGuiWindowFlags_NoSavedSettings |
-            ImGuiWindowFlags_NoFocusOnAppearing |
-            ImGuiWindowFlags_NoNav;
-        if (!draggableNow) badgeFlags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
-
-        ImGui::SetNextWindowBgAlpha(0.72f * badgeAlpha);
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, badgeAlpha);
-        if (ImGui::Begin("##CSS_StartupBadge", nullptr, badgeFlags)) {
-            std::string badgeText = displayModTitle;
-            auto appendBadgeBind = [&](bool enabled, const KeyBind& kb, const char* shortLabel) {
-                if (!enabled || kb.vk == 0) return;
-                badgeText += " | [";
-                badgeText += KeyBindToString(kb);
-                badgeText += "] ";
-                badgeText += shortLabel;
-                };
-            appendBadgeBind(true, snap.menuBind, "Menu");
-            appendBadgeBind(snap.enableToggleIdleBind, snap.toggleIdleBind, "Keep Screen Up");
-            appendBadgeBind(snap.enableToggleHideUIBind, snap.toggleHideUIBind, "Hide UI");
-            appendBadgeBind(snap.enableRollRandomBind, snap.rollRandomBind, "Random");
-            if (draggableNow) {
-                badgeText += "  (Drag to move)";
-            }
-            ImGui::TextUnformatted(badgeText.c_str());
-
-            if (draggableNow && validDisplaySize) {
-                const ImVec2 curPos = ImGui::GetWindowPos();
-                const float maxX = (std::max)(0.0f, io.DisplaySize.x - 40.0f);
-                const float maxY = (std::max)(0.0f, io.DisplaySize.y - 20.0f);
-                const int nx = static_cast<int>(std::clamp(curPos.x, 0.0f, maxX));
-                const int ny = static_cast<int>(std::clamp(curPos.y, 0.0f, maxY));
-                if (nx != snap.badgeCustomX || ny != snap.badgeCustomY) {
-                    {
-                        std::lock_guard<std::mutex> lock(g_cfgMutex);
-                        g_cfg.badgeCustomX = nx;
-                        g_cfg.badgeCustomY = ny;
-                    }
-                    snap.badgeCustomX = nx;
-                    snap.badgeCustomY = ny;
-                    g_badgePosDirty = true;
-                }
-                if (g_badgePosDirty && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    RequestConfigSave();
-                    g_badgePosDirty = false;
-                }
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar();
-    }
-    else {
-        ReleaseBadgeSlot();
-    }
-
-    // 2. Status toast notification overlay (cooperative auto-stacking + draggable preview when menu is open)
-    float toastAlpha = 1.0f;
-    if (g_toastActive) {
-        const ULONGLONG now = GetTickCount64();
-        const ULONGLONG totalMs = static_cast<ULONGLONG>(std::clamp(snap.statusToastSeconds, 1, 15)) * 1000ULL;
-        const ULONGLONG elapsed = now - g_toastStartTick;
-        if (elapsed >= totalMs) {
-            g_toastActive = false;
-        }
-        else if (totalMs - elapsed < 750ULL) {
-            toastAlpha = static_cast<float>(totalMs - elapsed) / 750.0f;
-        }
-    }
-
-    const bool showSeparateToastPreview = menuOpen && snap.showStatusToast && !toastSharesBadgePos;
-    const bool showToast = snap.showStatusToast && (g_toastActive || showSeparateToastPreview);
-    if (showSeparateToastPreview && !g_toastActive) toastAlpha = 1.0f;
-
-    if (showToast) {
-        BadgeAnchor effectiveAnchor = BadgeAnchor::BottomLeft;
-        int curX = -1;
-        int curY = -1;
-        bool* applyOncePtr = nullptr;
-        bool draggableNow = false;
-        int slot = 0;
-
-        if (toastSharesBadgePos) {
-            effectiveAnchor = static_cast<BadgeAnchor>(snap.badgeAnchor);
-            curX = snap.badgeCustomX;
-            curY = snap.badgeCustomY;
-            applyOncePtr = &g_applyBadgeCustomPosOnce;
-            draggableNow = (effectiveAnchor == BadgeAnchor::Custom) && menuOpen;
-            if (effectiveAnchor == BadgeAnchor::Custom) ReleaseToastSlot();
-            else slot = AcquireToastSlot(static_cast<int>(effectiveAnchor));
-        }
-        else {
-            effectiveAnchor = static_cast<BadgeAnchor>(snap.statusToastAnchor - 1);
-            curX = snap.toastCustomX;
-            curY = snap.toastCustomY;
-            applyOncePtr = &g_applyToastCustomPosOnce;
-            draggableNow = (effectiveAnchor == BadgeAnchor::Custom) && menuOpen;
-            if (effectiveAnchor == BadgeAnchor::Custom) ReleaseToastSlot();
-            else slot = AcquireToastSlot(static_cast<int>(effectiveAnchor));
-        }
-
-        const int origX = curX;
-        const int origY = curY;
-        if (validDisplaySize) {
-            PositionBadgeWindow(io, effectiveAnchor, slot, slotStride,
-                curX, curY, draggableNow, *applyOncePtr);
-            if (curX != origX || curY != origY) {
-                {
-                    std::lock_guard<std::mutex> lock(g_cfgMutex);
-                    if (toastSharesBadgePos) {
-                        g_cfg.badgeCustomX = curX;
-                        g_cfg.badgeCustomY = curY;
-                    }
-                    else {
-                        g_cfg.toastCustomX = curX;
-                        g_cfg.toastCustomY = curY;
-                    }
-                }
-                if (toastSharesBadgePos) {
-                    snap.badgeCustomX = curX;
-                    snap.badgeCustomY = curY;
-                }
-                else {
-                    snap.toastCustomX = curX;
-                    snap.toastCustomY = curY;
-                }
-            }
-        }
-
-        std::string msg;
-        if (g_toastActive) {
-            std::lock_guard<std::mutex> lock(g_toastMutex);
-            msg = g_toastText;
-        }
-        if (msg.empty()) msg = "Status Toast Preview";
-
-        ImGuiWindowFlags toastFlags =
-            ImGuiWindowFlags_NoDecoration |
-            ImGuiWindowFlags_AlwaysAutoResize |
-            ImGuiWindowFlags_NoSavedSettings |
-            ImGuiWindowFlags_NoFocusOnAppearing |
-            ImGuiWindowFlags_NoNav;
-        if (!draggableNow) toastFlags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
-
-        ImGui::SetNextWindowBgAlpha(0.76f * toastAlpha);
-        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, toastAlpha);
-        if (ImGui::Begin("##CSS_StatusToast", nullptr, toastFlags)) {
-            if (draggableNow) {
-                ImGui::Text("%s: %s  (Drag to move)", displayModTitle, msg.c_str());
-            }
-            else {
-                ImGui::Text("%s: %s", displayModTitle, msg.c_str());
-            }
-
-            if (draggableNow && validDisplaySize) {
-                const ImVec2 winPos = ImGui::GetWindowPos();
-                const float maxX = (std::max)(0.0f, io.DisplaySize.x - 40.0f);
-                const float maxY = (std::max)(0.0f, io.DisplaySize.y - 20.0f);
-                const int nx = static_cast<int>(std::clamp(winPos.x, 0.0f, maxX));
-                const int ny = static_cast<int>(std::clamp(winPos.y, 0.0f, maxY));
-                bool& dirtyRef = toastSharesBadgePos ? g_badgePosDirty : g_toastPosDirty;
-                if (nx != curX || ny != curY) {
-                    {
-                        std::lock_guard<std::mutex> lock(g_cfgMutex);
-                        if (toastSharesBadgePos) {
-                            g_cfg.badgeCustomX = nx;
-                            g_cfg.badgeCustomY = ny;
-                        }
-                        else {
-                            g_cfg.toastCustomX = nx;
-                            g_cfg.toastCustomY = ny;
-                        }
-                    }
-                    if (toastSharesBadgePos) {
-                        snap.badgeCustomX = nx;
-                        snap.badgeCustomY = ny;
-                    }
-                    else {
-                        snap.toastCustomX = nx;
-                        snap.toastCustomY = ny;
-                    }
-                    dirtyRef = true;
-                }
-                if (dirtyRef && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    RequestConfigSave();
-                    dirtyRef = false;
-                }
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleVar();
-    }
-    else {
-        ReleaseToastSlot();
-    }
-
-    // 3. First-Time Keybind Setup popup (cooperative stacking with other TK8 ASI mods)
-    if (setupOpen) {
-        const int slot = AcquireSetupSlot();
-        const float offset = static_cast<float>(slot) * 40.0f;
-        const char* setupTitle = kIsTestBuild
-            ? "Tekken 8 Custom Title Screen [TEST] - First-Time Setup"
-            : "Tekken 8 Custom Title Screen - First-Time Setup";
-        const float minSetupW = std::clamp(ImGui::CalcTextSize(setupTitle).x + 68.0f, 480.0f, 680.0f);
-        if (validDisplaySize) {
-            ImGui::SetNextWindowPos(
-                ImVec2(io.DisplaySize.x * 0.5f + offset, io.DisplaySize.y * 0.5f + offset),
-                ImGuiCond_FirstUseEver,
-                ImVec2(0.5f, 0.5f)
-            );
-        }
-        ImGui::SetNextWindowSizeConstraints(ImVec2(minSetupW, 0.0f), ImVec2(720.0f, (std::max)(300.0f, io.DisplaySize.y - 40.0f)));
-        ImGui::SetNextWindowSize(ImVec2(minSetupW, 0.0f), ImGuiCond_FirstUseEver);
-
-        if (ImGui::Begin(setupTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-            ImGui::TextWrapped("Set your main shortcuts for %s. Supports single keys or modifier + key combinations (e.g. L-Shift + F2).", kModDisplayName);
-            ImGui::TextDisabled("Use distinct shortcuts if multiple ASI mods are installed.");
-            ImGui::Separator();
-
-            const int rebind = g_rebindMode.load(std::memory_order_relaxed);
-            const std::string heldMods = (rebind != 0) ? FormatHeldModifiers(CaptureCurrentModifiers()) : "";
-            auto drawSetupRebind = [&](const char* name, const KeyBind& kb, int rbId) {
-                if (rebind == rbId) {
-                    const std::string prompt = std::string(name) + ": " + heldMods + "Press key... (ESC to cancel)##setup_rb" + std::to_string(rbId);
-                    if (ImGui::Button(prompt.c_str())) SetRebindMode(0);
-                }
-                else {
-                    const std::string label = std::string(name) + ": " + KeyBindToString(kb) + " (Click to Rebind)##setup_rb" + std::to_string(rbId);
-                    if (ImGui::Button(label.c_str())) SetRebindMode(rbId);
-                }
-                };
-
-            drawSetupRebind("Overlay Menu", snap.menuBind, 2);
-            drawSetupRebind("Cycle Camera Angle", snap.cycleCameraBind, 3);
-            drawSetupRebind("Roll Random Now", snap.rollRandomBind, 6);
-
-            ImGui::Separator();
-            OverlayState ovSetup = GetOverlayStateCopy();
-            if (ImGui::Checkbox("Show Overlay Menu on Launch", &ovSetup.showOnLaunch)) {
-                {
-                    std::lock_guard<std::mutex> lock(g_overlayStateMutex);
-                    g_overlayState.showOnLaunch = ovSetup.showOnLaunch;
-                }
-                SaveOverlayIni(ovSetup);
-            }
-            ImGui::SameLine();
-            HelpMarker("When enabled, the overlay menu opens automatically on the Title Screen when the game starts. You can change this anytime in Menu & Shortcuts.");
-
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            ImGui::TextWrapped("More shortcuts (Keep Idle, Hide UI, Prev/Next Character & Outfit) and the launch option can be changed anytime in the Menu & Shortcuts section.");
-            ImGui::PopStyleColor();
-            ImGui::Separator();
-
-            if (ImGui::Button("Save & Continue")) {
-                SetRebindMode(0);
-                {
-                    std::lock_guard<std::mutex> lock(g_cfgMutex);
-                    g_cfg.keybindsConfigured = true;
-                    SyncFastAtomicsLocked(g_cfg);
-                }
-                snap.keybindsConfigured = true;
-                RequestConfigSave();
-                SaveOverlayIni(GetOverlayStateCopy());
-                g_firstTimeSetupOpen.store(false, std::memory_order_relaxed);
-                ReleaseSetupSlot();
-                if (GetOverlayStateCopy().showOnLaunch) {
-                    g_overlayAutoShowConsumed.store(true, std::memory_order_release);
-                    g_menuOpen.store(true, std::memory_order_release);
-                }
-                UpdateEffectiveTitleInputBlock();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Reset Defaults")) {
-                SetRebindMode(0);
-                {
-                    std::lock_guard<std::mutex> lock(g_cfgMutex);
-                    g_cfg.menuBind = { VK_F2, MOD_NONE };
-                    g_cfg.cycleCameraBind = { VK_F2, MOD_LSHIFT };
-                    g_cfg.rollRandomBind = { VK_F2, MOD_LALT | MOD_LSHIFT };
-                    SyncFastAtomicsLocked(g_cfg);
-                }
-                snap.menuBind = { VK_F2, MOD_NONE };
-                snap.cycleCameraBind = { VK_F2, MOD_LSHIFT };
-                snap.rollRandomBind = { VK_F2, MOD_LALT | MOD_LSHIFT };
-                RequestConfigSave();
-            }
-        }
-        ImGui::End();
-    }
-    else {
-        ReleaseSetupSlot();
-    }
-
-    // 3b. New Update Available popup (cooperative stacking with other TK8 ASI mods)
-    if (updatePopupOpen) {
-        const UpdateInfo& updSnap = GetCachedUpdateInfo();
-
-        const int slot = AcquireUpdateSlot();
-        const float offset = static_cast<float>(slot) * 40.0f;
-        ImGui::SetNextWindowPos(
-            ImVec2(io.DisplaySize.x * 0.5f + offset, io.DisplaySize.y * 0.5f + offset),
-            ImGuiCond_FirstUseEver,
-            ImVec2(0.5f, 0.5f)
-        );
-        ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_FirstUseEver);
-
-        bool popupKeepOpen = true;
-        const char* popupTitle = kIsTestBuild
-            ? "Tekken 8 Custom Title Screen [TEST] - New Update Available"
-            : "Tekken 8 Custom Title Screen - New Update Available";
-        if (ImGui::Begin(popupTitle, &popupKeepOpen, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-            if (kIsTestBuild) {
-                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "[TEST BUILD]");
-                ImGui::SameLine();
-            }
-            ImGui::Text("Current: v%s  ->  Latest: v%s", kModVersion, updSnap.latestVersion.c_str());
-            ImGui::Separator();
-
-            ImGui::TextDisabled("Changelog:");
-            ImGui::BeginChild("##CSS_ChangelogScroll", ImVec2(455.0f, 150.0f), true);
-            const float wrapWidth = ImGui::GetContentRegionAvail().x;
-            DrawChangelogWithLinks(updSnap.changelog, wrapWidth);
-            ImGui::EndChild();
-
-            ImGui::Separator();
-
-            const bool workerBusy = g_updateWorkerRunning.load(std::memory_order_relaxed);
-            const bool installedThisSession = g_updateInstalledInSession.load(std::memory_order_relaxed);
-            if (updSnap.state == UpdateState::Checking) {
-                ImGui::TextDisabled("%s", updSnap.statusMessage.empty() ? "Checking for updates..." : updSnap.statusMessage.c_str());
-                if (ImGui::Button("Close")) {
-                    popupKeepOpen = false;
-                }
-            }
-            else if (updSnap.state == UpdateState::Downloading) {
-                float frac = 0.0f;
-                if (updSnap.totalBytes > 0) {
-                    frac = std::clamp(static_cast<float>(updSnap.bytesDownloaded) / static_cast<float>(updSnap.totalBytes), 0.0f, 1.0f);
-                }
-                ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f));
-                ImGui::TextDisabled("%s", updSnap.statusMessage.c_str());
-            }
-            else if (updSnap.state == UpdateState::Installed) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.95f, 0.45f, 1.0f));
-                ImGui::TextWrapped("Update installed (v%s). Restart Tekken 8 to apply the new version.", updSnap.latestVersion.c_str());
-                ImGui::PopStyleColor();
-
-                if (!updSnap.backupAsiName.empty()) {
-                    ImGui::TextDisabled("Backup saved: %s%s%s",
-                        updSnap.backupAsiName.c_str(),
-                        updSnap.backupIniName.empty() ? "" : " & ",
-                        updSnap.backupIniName.c_str());
-                }
-                ImGui::TextDisabled("You can keep using the mod normally during this session.");
-
-                if (ImGui::Button("Close")) {
-                    popupKeepOpen = false;
-                }
-            }
-            else if (updSnap.state == UpdateState::UpToDate) {
-                ImGui::TextDisabled("%s", updSnap.statusMessage.empty() ? "Up to date." : updSnap.statusMessage.c_str());
-                if (ImGui::Button("Close")) {
-                    popupKeepOpen = false;
-                }
-            }
-            else if (updSnap.state == UpdateState::Error) {
-                ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), "Update failed: %s", updSnap.statusMessage.c_str());
-                ImGui::BeginDisabled(workerBusy || installedThisSession);
-                if (ImGui::Button("Retry")) {
-                    if (updSnap.downloadUrl.empty()) {
-                        StartUpdateCheckAsync(true);
-                    }
-                    else {
-                        StartUpdateDownloadAsync();
-                    }
-                }
-                ImGui::EndDisabled();
-                ImGui::SameLine();
-                if (ImGui::Button("Open Release Page") && IsHttpOrHttpsUrl(updSnap.releasePageUrl, kIsTestBuild)) {
-                    g_pendingShellUrl = updSnap.releasePageUrl;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Close")) {
-                    popupKeepOpen = false;
-                }
-            }
-            else {
-                ImGui::TextDisabled("Your settings will be preserved. The new version applies on next launch.");
-                ImGui::BeginDisabled(workerBusy || updSnap.downloadUrl.empty() || installedThisSession);
-                if (ImGui::Button("Update Now")) {
-                    StartUpdateDownloadAsync();
-                }
-                ImGui::EndDisabled();
-                ImGui::SameLine();
-                if (ImGui::Button("Later")) {
-                    popupKeepOpen = false;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Don't Show Again")) {
-                    {
-                        std::lock_guard<std::mutex> lock(g_cfgMutex);
-                        g_cfg.checkForUpdatesOnLaunch = false;
-                    }
-                    snap.checkForUpdatesOnLaunch = false;
-                    RequestConfigSave();
-                    popupKeepOpen = false;
-                }
-            }
-        }
-        ImGui::End();
-
-        if (!popupKeepOpen) {
-            g_updatePopupOpen.store(false, std::memory_order_relaxed);
-            ReleaseUpdateSlot();
-        }
-    }
-    else {
-        ReleaseUpdateSlot();
-    }
-
-    // 4. Main Interactive Overlay Window (square, auto-sized, matching other TK8 ASI mods)
-    if (!menuOpen) return;
-
-    bool openFlag = true;
-    bool changed = false;
-    bool needCharRefresh = false;
-    bool needCamApply = false;
-    bool resetShortcutsClicked = false;
-
-    {
-        OverlayState ov = GetOverlayStateCopy();
-        if (ov.hasSavedPos && validDisplaySize) {
-            const float maxX = (std::max)(0.0f, io.DisplaySize.x - 100.0f);
-            const float maxY = (std::max)(0.0f, io.DisplaySize.y - 60.0f);
-            const float cx = std::clamp(ov.posX, 0.0f, maxX);
-            const float cy = std::clamp(ov.posY, 0.0f, maxY);
-            ImGui::SetNextWindowPos(ImVec2(cx, cy), ImGuiCond_FirstUseEver, ImVec2(0.0f, 0.0f));
-        }
-        else if (validDisplaySize) {
-            const float minRightX = (std::min)(io.DisplaySize.x - 14.0f, 474.0f);
-            const float defRightX = std::clamp(io.DisplaySize.x * 0.83f, minRightX, (std::max)(minRightX, io.DisplaySize.x - 14.0f));
-            ImGui::SetNextWindowPos(ImVec2(defRightX, 14.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
-        }
-    }
-    ImGui::SetNextWindowSizeConstraints(
-        ImVec2(450.0f, 0.0f),
-        ImVec2(680.0f, (std::max)(300.0f, io.DisplaySize.y - 40.0f))
-    );
-    ImGui::SetNextWindowSize(ImVec2(kIsTestBuild ? 520.0f : 460.0f, 0.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin(displayModTitle, &openFlag, ImGuiWindowFlags_AlwaysAutoResize)) {
-        {
-            static bool   s_posInit = false;
-            static ImVec2 s_anchorPos(0.0f, 0.0f);
-            static bool   s_posDirty = false;
-            const ImVec2 curPos = ImGui::GetWindowPos();
-            if (!s_posInit) {
-                s_anchorPos = curPos;
-                s_posInit = true;
-            }
-            else if (std::fabs(curPos.x - s_anchorPos.x) > 1.0f || std::fabs(curPos.y - s_anchorPos.y) > 1.0f) {
-                if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    s_posDirty = true;
-                }
-                else if (s_posDirty) {
-                    s_posDirty = false;
-                    s_anchorPos = curPos;
-                    OverlayState ovSave;
-                    {
-                        std::lock_guard<std::mutex> lock(g_overlayStateMutex);
-                        g_overlayState.hasSavedPos = true;
-                        g_overlayState.posX = curPos.x;
-                        g_overlayState.posY = curPos.y;
-                        ovSave = g_overlayState;
-                    }
-                    SaveOverlayIni(ovSave);
-                }
-            }
-        }
-        if (ImGui::Checkbox("Keep Title Screen Up When Idle", &snap.preventIdleTimeout)) {
-            SetIdleTimeoutPatchEnabled(snap.preventIdleTimeout);
-            changed = true;
-        }
-        ImGui::SameLine();
-        HelpMarker("Prevents the Title Screen from timing out into the opening/intro movie after 30 seconds of inactivity. Unchecking starts a fresh 30-second countdown. Press Any Button continues to work normally at any time.");
-
-        if (ImGui::Checkbox("Hide Title Screen UI", &snap.hideTitleUI)) {
-            g_hideTitleUIFast.store(snap.hideTitleUI, std::memory_order_release);
-            g_pendingApplyHideTitleUI.store(true, std::memory_order_release);
-            changed = true;
-        }
-        ImGui::SameLine();
-        HelpMarker("Hides the Title Screen logo, Press Any Button prompt, copyright, and version text.");
-
-        if (ImGui::Checkbox("Block Title Screen Inputs", &snap.blockTitleInputs)) {
-            g_blockTitleInputsFast.store(snap.blockTitleInputs, std::memory_order_release);
-            UpdateEffectiveTitleInputBlock();
-            changed = true;
-        }
-        ImGui::SameLine();
-        HelpMarker("Blocks all game button/controller/mouse inputs on the Title Screen so pressing any button will not transition to the Main Menu. Mod hotkeys remain active.");
-
-        if (ImGui::Checkbox("Ignore Inputs When Unfocused", &snap.ignoreUnfocusedInputs)) {
-            g_ignoreUnfocusedInputsFast.store(snap.ignoreUnfocusedInputs, std::memory_order_release);
-            UpdateEffectiveTitleInputBlock();
-            changed = true;
-        }
-        ImGui::SameLine();
-        HelpMarker("Prevents keypresses in other apps from triggering 'Press Any Button' while Tekken 8 is running in the background.");
-
-        ImGui::Separator();
-
-        const bool bootLocked = g_controlsLockedBoot.load(std::memory_order_acquire);
-        const bool swapLocked = g_controlsLockedSwap.load(std::memory_order_acquire);
-        const bool controlsLocked = bootLocked || swapLocked;
-        if (controlsLocked) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.80f, 0.30f, 1.0f));
-            ImGui::TextWrapped("%s", bootLocked
-                ? "Waiting for game data and save slots to finish loading..."
-                : "Loading character model & lighting... controls will unlock once ready.");
-            ImGui::PopStyleColor();
-        }
-
-        ImGui::BeginDisabled(controlsLocked);
-        // Sync with Main Menu Character Display Settings checkbox
-        bool syncWithMainMenu = (snap.scopeMode == static_cast<int>(ScopeMode::FollowMainMenuSettings));
-        if (ImGui::Checkbox("Sync with Main Menu Character Display Settings", &syncWithMainMenu)) {
-            snap.scopeMode = syncWithMainMenu
-                ? static_cast<int>(ScopeMode::FollowMainMenuSettings)
-                : static_cast<int>(ScopeMode::StartScreenOnly);
-            changed = true;
-            needCharRefresh = true;
-        }
-        ImGui::SameLine();
-        HelpMarker("When checked, automatically mirrors the character and outfit configured in Options > Screen Settings > Main Menu Character Display Settings right on launch (manual dropdowns below are disabled).\n\nWhen unchecked, lets you pick a separate Title Screen character and outfit below while still transitioning seamlessly into the Main Menu if it matches your Main Menu Character Display pick.");
-
-        if (syncWithMainMenu) {
-            const MainMenuDisplayInfo mm = GetMainMenuDisplayInfoCopy();
-            const bool isCustomPick = (mm.known && mm.usesCustom && mm.fighterId >= 0);
-            const bool isDefaultPick = (mm.known && !mm.usesCustom);
-            const int32_t dispFid = isCustomPick ? mm.fighterId : (isDefaultPick ? g_bootVanillaFighterId.load(std::memory_order_acquire) : -1);
-
-            if (dispFid >= 0) {
-                std::string outfitDesc = "Default 01";
-                char previewKind = 'P';
-                int  previewIdx = 0; // 0-based preset/custom/shared index
-                int32_t previewCostumeType = 0;
-
-                if (isCustomPick) {
-                    if (mm.costumeType == 50 && mm.slot >= 0) {
-                        if (mm.slot < kMaxCustomSlots) {
-                            outfitDesc = FormatTwoDigitSlotLabel("Custom Slot", mm.slot + 1);
-                            previewKind = 'C';
-                            previewIdx = mm.slot;
-                        }
-                        else {
-                            outfitDesc = FormatTwoDigitSlotLabel("Shared Slot", mm.slot - kMaxCustomSlots + 1);
-                            previewKind = 'S';
-                            previewIdx = mm.slot - kMaxCustomSlots;
-                        }
-                    }
-                    else if (mm.costumeType >= 0 && mm.costumeType != 55) {
-                        previewCostumeType = mm.costumeType;
-                        int presetIdx = -1;
-                        {
-                            std::lock_guard<std::mutex> lock(g_slotsMutex);
-                            for (int i = 0; i < kMaxPresets; ++i) {
-                                if (g_presetCostumeTypeIds[i] == mm.costumeType) {
-                                    presetIdx = i;
-                                    break;
-                                }
-                            }
-                        }
-                        if (presetIdx < 0) {
-                            if (mm.costumeType == 0) presetIdx = 0;
-                            else if (mm.costumeType == 1) presetIdx = 1;
-                            else if (mm.costumeType == 10) presetIdx = 2;
-                            else if (mm.costumeType == 20 || mm.costumeType == 30 || mm.costumeType == 11) presetIdx = 3;
-                        }
-                        if (presetIdx >= 0) {
-                            outfitDesc = FormatTwoDigitSlotLabel("Default", presetIdx + 1);
-                            previewIdx = presetIdx;
-                        }
-                        else {
-                            outfitDesc = "Preset (Type " + std::to_string(mm.costumeType) + ")";
-                            previewIdx = 0;
-                        }
-                    }
-                }
-                else {
-                    outfitDesc = "Default 01 (Game Default)";
-                }
-
-                const std::string syncLine = "Synced: " + GetFighterLabelById(dispFid) + " - " + outfitDesc;
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("%s", syncLine.c_str());
-                ImGui::PopStyleColor();
-
-                if (ImGui::IsItemHovered()) {
-                    ImTextureID texId = static_cast<ImTextureID>(0);
-                    float tw = 0.0f, th = 0.0f;
-                    bool hasPreview = false;
-                    if (previewKind == 'P') {
-                        const std::string fCode = GetFighterCodeById(dispFid);
-                        if (!fCode.empty()) {
-                            const std::string thumbPath = LookupPresetSlotThumbAssetPath(dispFid, previewIdx, fCode, previewCostumeType);
-                            if (!thumbPath.empty() && EnsureUeTexturePreview(thumbPath, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                                hasPreview = true;
-                            }
-                        }
-                    }
-                    else if (previewKind == 'C') {
-                        if (EnsureSlotThumbnailPreview(dispFid, previewIdx, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                            hasPreview = true;
-                        }
-                    }
-                    else if (previewKind == 'S') {
-                        if (EnsureSlotThumbnailPreview(60 + (previewIdx / 10), previewIdx % 10, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                            hasPreview = true;
-                        }
-                    }
-                    if (hasPreview) {
-                        ImGui::BeginTooltip();
-                        ImGui::Text("%s - %s", GetFighterLabelById(dispFid).c_str(), outfitDesc.c_str());
-                        const float dispH = 136.0f;
-                        ImGui::Image(texId, ImVec2(dispH * (tw / th), dispH));
-                        ImGui::EndTooltip();
-                    }
-                }
-            }
-            else if (isDefaultPick) {
-                ImGui::TextDisabled("Synced: Default Character");
-            }
-            else {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.80f, 0.30f, 1.0f));
-                ImGui::TextWrapped("Reading Options > Main Menu Character Display Settings from save...");
-                ImGui::PopStyleColor();
-            }
-        }
-
-        // Character & Costume Selection (grayed out when Sync with Main Menu Character Display Settings is checked)
-        ImGui::BeginDisabled(syncWithMainMenu);
-        {
-            std::vector<FighterEntry> rosterCopy;
-            {
-                std::lock_guard<std::mutex> lock(g_rosterMutex);
-                rosterCopy = g_roster;
-            }
-
-            const bool customSavesReady = g_pathACustomSavesReady.load(std::memory_order_acquire);
-            PathASlotIndex idxSnap{};
-            if (customSavesReady) {
-                std::lock_guard<std::mutex> lock(g_pathASlotIndexMutex);
-                idxSnap = g_pathASlotIndex;
-            }
-
-            auto collectFighterSlots = [&](int32_t fid, std::vector<int>& outCustom, std::vector<int>& outShared) {
-                outCustom.clear();
-                outShared.clear();
-                if (!customSavesReady || !idxSnap.ready) return;
-                if (fid >= 0 && fid < 60) {
-                    for (int s = 0; s < kMaxCustomSlots; ++s) {
-                        if (idxSnap.customFilled[fid][s]) outCustom.push_back(s);
-                    }
-                }
-                for (int s = 0; s < kMaxSharedSlots; ++s) {
-                    if (!idxSnap.sharedFilled[s]) continue;
-                    if (SharedSlotHiddenFor(idxSnap, s, fid)) continue;
-                    outShared.push_back(s);
-                }
-                };
-
-            auto containsI = [](const std::string& hay, const char* needle) -> bool {
-                if (!needle || needle[0] == '\0') return true;
-                std::string h = hay, n = needle;
-                for (char& ch : h) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                for (char& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                return h.find(n) != std::string::npos;
-                };
-
-            // Dynamically size Character & Outfit dropdowns to fit the longest fighter label without cramping
-            float maxLabelTextW = 0.0f;
-            for (const auto& f : rosterCopy) {
-                maxLabelTextW = (std::max)(maxLabelTextW, ImGui::CalcTextSize(f.label.c_str()).x);
-            }
-            const std::string curLabel = (snap.fighterId >= 0) ? GetFighterLabelById(snap.fighterId) : "Loading...";
-            maxLabelTextW = (std::max)(maxLabelTextW, ImGui::CalcTextSize(curLabel.c_str()).x);
-            static char s_charSearchBuf[64]{};
-            const float btnW = 24.0f;
-            const float desiredComboW = maxLabelTextW + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f + 18.0f;
-            const float comboW = std::clamp(desiredComboW, 215.0f, kIsTestBuild ? 345.0f : 285.0f);
-            ImGui::SetNextItemWidth(comboW);
-            ImGui::SetNextWindowSizeConstraints(
-                ImVec2((std::max)(comboW, 300.0f), 0.0f),
-                ImVec2(450.0f, 410.0f)
-            );
-            if (ImGui::BeginCombo("##CharacterCombo", curLabel.c_str(), ImGuiComboFlags_HeightLargest)) {
-                // Pinned search bar + sort controls at top of dropdown (stays fixed above the scrollable list)
-                if (ImGui::IsWindowAppearing()) {
-                    s_charSearchBuf[0] = '\0';
-                    ImGui::SetKeyboardFocusHere();
-                }
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputTextWithHint("##CharSearch",
-                    kIsTestBuild ? "Search name, codename, or ID..." : "Search character...",
-                    s_charSearchBuf, sizeof(s_charSearchBuf));
-
-                // Sort mode + Ascending / Descending controls
-                {
-                    const int maxSortMode = kIsTestBuild ? 3 : 1;
-                    snap.charSortMode = std::clamp(snap.charSortMode, 0, maxSortMode);
-                    static constexpr const char* kSortLabelsPublic[] = { "Alphabetical", "Base A-Z + DLC" };
-                    static constexpr const char* kSortLabelsTest[] = { "Alphabetical", "Base A-Z + DLC", "Codename", "Fighter ID" };
-                    const char* const* sortLabels = kIsTestBuild ? kSortLabelsTest : kSortLabelsPublic;
-                    const int sortCount = kIsTestBuild ? 4 : 2;
-
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("Sort:");
-                    ImGui::SameLine(0.0f, 6.0f);
-                    const float dirBtnW = 46.0f;
-                    const float sortComboW = (std::max)(115.0f, ImGui::GetContentRegionAvail().x - dirBtnW - 6.0f);
-                    ImGui::SetNextItemWidth(sortComboW);
-                    if (ImGui::BeginCombo("##CharSortMode", sortLabels[snap.charSortMode])) {
-                        for (int sm = 0; sm < sortCount; ++sm) {
-                            const bool isSel = (snap.charSortMode == sm);
-                            if (ImGui::Selectable(sortLabels[sm], isSel)) {
-                                snap.charSortMode = sm;
-                                changed = true;
-                            }
-                            if (isSel) ImGui::SetItemDefaultFocus();
-                        }
-                        ImGui::EndCombo();
-                    }
-                    ImGui::SameLine(0.0f, 4.0f);
-                    if (ImGui::Button(snap.charSortDesc ? "Desc##CharSortDir" : "Asc##CharSortDir", ImVec2(dirBtnW, 0.0f))) {
-                        snap.charSortDesc = !snap.charSortDesc;
-                        changed = true;
-                    }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip(snap.charSortDesc ? "Descending order (click to switch to Ascending)" : "Ascending order (click to switch to Descending)");
-                    }
-                }
-                ImGui::Separator();
-
-                std::vector<const FighterEntry*> favFighters, otherFighters;
-                for (const auto& f : rosterCopy) {
-                    const bool matched = containsI(f.label, s_charSearchBuf) ||
-                        (kIsTestBuild && containsI(f.code, s_charSearchBuf));
-                    if (!matched) continue;
-                    if (snap.favoriteFighters.find(f.id) != snap.favoriteFighters.end()) favFighters.push_back(&f);
-                    else otherFighters.push_back(&f);
-                }
-
-                auto sortFighterPtrs = [&](std::vector<const FighterEntry*>& vec) {
-                    const int mode = std::clamp(snap.charSortMode, 0, kIsTestBuild ? 3 : 1);
-                    const bool desc = snap.charSortDesc;
-                    auto cmpAsc = [mode](const FighterEntry* a, const FighterEntry* b) -> bool {
-                        if (mode == 1) {
-                            // Base roster (ID <= 31) alphabetical, then DLC (ID >= 33, Eddy onward) oldest to latest by ID
-                            const bool aDlc = (a->id >= 33);
-                            const bool bDlc = (b->id >= 33);
-                            if (aDlc != bDlc) return !aDlc;
-                            if (aDlc) return a->id < b->id;
-                            return a->label < b->label;
-                        }
-                        if (mode == 2) {
-                            if (a->code != b->code) return a->code < b->code;
-                            return a->id < b->id;
-                        }
-                        if (mode == 3) {
-                            return a->id < b->id;
-                        }
-                        return a->label < b->label;
-                        };
-                    std::sort(vec.begin(), vec.end(), [&](const FighterEntry* a, const FighterEntry* b) {
-                        return desc ? cmpAsc(b, a) : cmpAsc(a, b);
-                        });
-                    };
-                sortFighterPtrs(favFighters);
-                sortFighterPtrs(otherFighters);
-
-                ImGui::BeginChild("##CharDropScroll", ImVec2(0.0f, 260.0f), false);
-                auto drawFighterRow = [&](const FighterEntry& f, bool isFav) {
-                    const bool isSel = (f.id == snap.fighterId);
-                    const std::string disp = isFav ? ("   " + f.label) : f.label;
-                    const ImVec2 rowMin = ImGui::GetCursorScreenPos();
-                    if (ImGui::Selectable((disp + "##f_" + std::to_string(f.id)).c_str(), isSel)) {
-                        snap.fighterId = f.id;
-                        std::vector<int> fCustom, fShared;
-                        collectFighterSlots(f.id, fCustom, fShared);
-
-                        auto itMem = snap.charSlotMemory.find(f.id);
-                        if (itMem != snap.charSlotMemory.end() && itMem->second.costumeCategory >= 0) {
-                            const auto& mem = itMem->second;
-                            if (mem.costumeCategory == static_cast<int>(CostumeCategory::CustomSlot) && !fCustom.empty()) {
-                                snap.costumeCategory = static_cast<int>(CostumeCategory::CustomSlot);
-                                snap.customSlotIndex = (mem.customSlotIndex >= 0 && std::find(fCustom.begin(), fCustom.end(), mem.customSlotIndex) != fCustom.end())
-                                    ? mem.customSlotIndex : fCustom.front();
-                            }
-                            else if (mem.costumeCategory == static_cast<int>(CostumeCategory::SharedSlot) && !fShared.empty()) {
-                                snap.costumeCategory = static_cast<int>(CostumeCategory::SharedSlot);
-                                snap.sharedSlotIndex = (mem.sharedSlotIndex >= 0 && std::find(fShared.begin(), fShared.end(), mem.sharedSlotIndex) != fShared.end())
-                                    ? mem.sharedSlotIndex : fShared.front();
-                            }
-                            else {
-                                snap.costumeCategory = static_cast<int>(CostumeCategory::Preset);
-                                snap.presetCostumeType = std::clamp(mem.presetCostumeType, 0, kMaxPresets - 1);
-                            }
-                        }
-                        else {
-                            snap.costumeCategory = static_cast<int>(CostumeCategory::Preset);
-                            snap.presetCostumeType = 0;
-                        }
-                        g_pendingProbeSlots.store(true, std::memory_order_release);
-                        changed = true;
-                        needCharRefresh = true;
-                    }
-                    if (isFav) {
-                        const float lineH = ImGui::GetTextLineHeight();
-                        DrawGoldStar(ImVec2(rowMin.x + 6.5f, rowMin.y + lineH * 0.5f), 4.6f);
-                    }
-                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                        if (isFav) snap.favoriteFighters.erase(f.id);
-                        else       snap.favoriteFighters.insert(f.id);
-                        changed = true;
-                    }
-                    if (ImGui::IsItemHovered() && !f.code.empty()) {
-                        const std::string selPath = "/Game/UI/Rep_Texture/CS_Character_Thumb_Selected/T_UI_CS_Character_Thumb_Selected_" + f.code + ".T_UI_CS_Character_Thumb_Selected_" + f.code;
-                        ImTextureID texId = static_cast<ImTextureID>(0);
-                        float tw = 0.0f, th = 0.0f;
-                        if (EnsureUeTexturePreview(selPath, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                            ImGui::BeginTooltip();
-                            ImGui::Text("%s", f.label.c_str());
-                            const float dispH = 136.0f;
-                            ImGui::Image(texId, ImVec2(dispH * (tw / th), dispH));
-                            ImGui::TextDisabled(isFav ? "Right-click to unfavorite" : "Right-click to favorite");
-                            ImGui::EndTooltip();
-                        }
-                    }
-                    if (isSel) ImGui::SetItemDefaultFocus();
-                    };
-
-                for (const FighterEntry* fp : favFighters) drawFighterRow(*fp, true);
-                if (!favFighters.empty() && !otherFighters.empty()) ImGui::Separator();
-                for (const FighterEntry* fp : otherFighters) drawFighterRow(*fp, false);
-                if (favFighters.empty() && otherFighters.empty()) {
-                    ImGui::TextDisabled("No matching characters");
-                }
-                ImGui::EndChild();
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine(0.0f, 3.0f);
-            if (ImGui::Button("<##PrevChar", ImVec2(btnW, 0.0f))) {
-                if (g_onTitleScreen.load(std::memory_order_acquire)) {
-                    g_controlsLockedSwap.store(true, std::memory_order_release);
-                }
-                g_pendingStepChar.store(-1, std::memory_order_release);
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Previous Character");
-            ImGui::SameLine(0.0f, 2.0f);
-            if (ImGui::Button(">##NextChar", ImVec2(btnW, 0.0f))) {
-                if (g_onTitleScreen.load(std::memory_order_acquire)) {
-                    g_controlsLockedSwap.store(true, std::memory_order_release);
-                }
-                g_pendingStepChar.store(+1, std::memory_order_release);
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Next Character");
-            ImGui::SameLine();
-            ImGui::TextUnformatted("Character");
-            ImGui::SameLine();
-            HelpMarker("Pick any playable fighter. Open the dropdown to search or sort, hover for a portrait preview, or right-click any character to star it as a Favorite.");
-
-            ProbedFighterSlots slotSnap;
-            {
-                std::lock_guard<std::mutex> lock(g_slotsMutex);
-                slotSnap = g_probedSlots;
-            }
-            const bool slotsMatchFighter = slotSnap.probed && (slotSnap.fighterId == snap.fighterId);
-
-            std::vector<int> filledCustom;
-            std::vector<int> filledShared;
-            collectFighterSlots(snap.fighterId, filledCustom, filledShared);
-
-            // Build available Outfit Source options dynamically (hide Custom / Shared if 0 slots for this fighter)
-            struct SourceOpt { int category; std::string label; };
-            std::vector<SourceOpt> sourceOpts;
-            sourceOpts.push_back({ static_cast<int>(CostumeCategory::Preset), "Preset Costumes (01-04)" });
-            if (!filledCustom.empty()) {
-                char buf[64]{};
-                std::snprintf(buf, sizeof(buf), "Character Custom Slots (%zu)", filledCustom.size());
-                sourceOpts.push_back({ static_cast<int>(CostumeCategory::CustomSlot), buf });
-            }
-            if (!filledShared.empty()) {
-                char buf[64]{};
-                std::snprintf(buf, sizeof(buf), "Shared Custom Slots (%zu)", filledShared.size());
-                sourceOpts.push_back({ static_cast<int>(CostumeCategory::SharedSlot), buf });
-            }
-
-            int activeSrcIdx = 0;
-            for (size_t i = 0; i < sourceOpts.size(); ++i) {
-                if (sourceOpts[i].category == snap.costumeCategory) {
-                    activeSrcIdx = static_cast<int>(i);
-                    break;
-                }
-            }
-            if (sourceOpts[activeSrcIdx].category != snap.costumeCategory) {
-                snap.costumeCategory = static_cast<int>(CostumeCategory::Preset);
-                snap.presetCostumeType = 0;
-                activeSrcIdx = 0;
-                if (g_pathACustomSavesReady.load(std::memory_order_acquire)) {
-                    auto& mem = snap.charSlotMemory[snap.fighterId];
-                    mem.costumeCategory = static_cast<int>(CostumeCategory::Preset);
-                    mem.presetCostumeType = 0;
-                    changed = true;
-                    needCharRefresh = true;
-                }
-            }
-
-            if (sourceOpts.size() > 1) {
-                if (ImGui::BeginCombo("Outfit Source", sourceOpts[activeSrcIdx].label.c_str())) {
-                    for (size_t i = 0; i < sourceOpts.size(); ++i) {
-                        const bool isSel = (static_cast<int>(i) == activeSrcIdx);
-                        if (ImGui::Selectable(sourceOpts[i].label.c_str(), isSel)) {
-                            snap.costumeCategory = sourceOpts[i].category;
-                            auto& mem = snap.charSlotMemory[snap.fighterId];
-                            mem.costumeCategory = snap.costumeCategory;
-                            if (snap.costumeCategory == static_cast<int>(CostumeCategory::Preset)) {
-                                snap.presetCostumeType = std::clamp(mem.presetCostumeType, 0, kMaxPresets - 1);
-                            }
-                            else if (snap.costumeCategory == static_cast<int>(CostumeCategory::CustomSlot) && !filledCustom.empty()) {
-                                if (mem.customSlotIndex >= 0 && std::find(filledCustom.begin(), filledCustom.end(), mem.customSlotIndex) != filledCustom.end()) {
-                                    snap.customSlotIndex = mem.customSlotIndex;
-                                }
-                                else {
-                                    snap.customSlotIndex = filledCustom.front();
-                                    mem.customSlotIndex = snap.customSlotIndex;
-                                }
-                            }
-                            else if (snap.costumeCategory == static_cast<int>(CostumeCategory::SharedSlot) && !filledShared.empty()) {
-                                if (mem.sharedSlotIndex >= 0 && std::find(filledShared.begin(), filledShared.end(), mem.sharedSlotIndex) != filledShared.end()) {
-                                    snap.sharedSlotIndex = mem.sharedSlotIndex;
-                                }
-                                else {
-                                    snap.sharedSlotIndex = filledShared.front();
-                                    mem.sharedSlotIndex = snap.sharedSlotIndex;
-                                }
-                            }
-                            changed = true;
-                            needCharRefresh = true;
-                        }
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-            }
-
-            auto drawThumbPreview = [](int32_t bankId, int32_t subSlot, float targetHeight) {
-                ImTextureID texId = static_cast<ImTextureID>(0);
-                float tw = 0.0f, th = 0.0f;
-                if (EnsureSlotThumbnailPreview(bankId, subSlot, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                    const float dispH = targetHeight;
-                    const float dispW = dispH * (tw / th);
-                    ImGui::Image(texId, ImVec2(dispW, dispH));
-                }
-                };
-
-            auto drawPrevNextOutfitBtns = [&](const char* labelText, const char* helpText) {
-                ImGui::SameLine(0.0f, 3.0f);
-                if (ImGui::Button("<##PrevOutfit", ImVec2(btnW, 0.0f))) {
-                    if (g_onTitleScreen.load(std::memory_order_acquire)) {
-                        g_controlsLockedSwap.store(true, std::memory_order_release);
-                    }
-                    g_pendingStepOutfit.store(-1, std::memory_order_release);
-                }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Previous Outfit");
-                ImGui::SameLine(0.0f, 2.0f);
-                if (ImGui::Button(">##NextOutfit", ImVec2(btnW, 0.0f))) {
-                    if (g_onTitleScreen.load(std::memory_order_acquire)) {
-                        g_controlsLockedSwap.store(true, std::memory_order_release);
-                    }
-                    g_pendingStepOutfit.store(+1, std::memory_order_release);
-                }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Next Outfit");
-                ImGui::SameLine();
-                ImGui::TextUnformatted(labelText);
-                ImGui::SameLine();
-                HelpMarker(helpText);
-                };
-
-            if (snap.costumeCategory == static_cast<int>(CostumeCategory::Preset)) {
-                const int curPreset = std::clamp(snap.presetCostumeType, 0, kMaxPresets - 1);
-                char presetPreview[96]{};
-                if (slotsMatchFighter && !slotSnap.presets[curPreset].label.empty()) {
-                    std::snprintf(presetPreview, sizeof(presetPreview), "%s", slotSnap.presets[curPreset].label.c_str());
-                }
-                else {
-                    std::snprintf(presetPreview, sizeof(presetPreview), "Default %02d", curPreset + 1);
-                }
-
-                const std::string activeFighterCode = GetFighterCodeById(snap.fighterId);
-                ImGui::SetNextItemWidth(comboW);
-                if (ImGui::BeginCombo("##PresetCombo", presetPreview)) {
-                    std::vector<int> favP, otherP;
-                    for (int pIdx = 0; pIdx < kMaxPresets; ++pIdx) {
-                        const std::string favKey = std::to_string(snap.fighterId) + "_P" + std::to_string(pIdx + 1);
-                        if (snap.favoriteOutfits.find(favKey) != snap.favoriteOutfits.end()) favP.push_back(pIdx);
-                        else otherP.push_back(pIdx);
-                    }
-                    auto drawPresetRow = [&](int pIdx, bool isFav) {
-                        char buf[96]{};
-                        if (slotsMatchFighter && !slotSnap.presets[pIdx].label.empty())
-                            std::snprintf(buf, sizeof(buf), "%s", slotSnap.presets[pIdx].label.c_str());
-                        else
-                            std::snprintf(buf, sizeof(buf), "Default %02d", pIdx + 1);
-                        const std::string favKey = std::to_string(snap.fighterId) + "_P" + std::to_string(pIdx + 1);
-                        const std::string disp = isFav ? (std::string("   ") + buf) : std::string(buf);
-                        const bool isSel = (snap.presetCostumeType == pIdx);
-                        const ImVec2 rowMin = ImGui::GetCursorScreenPos();
-                        if (ImGui::Selectable((disp + "##p_" + std::to_string(pIdx)).c_str(), isSel)) {
-                            snap.presetCostumeType = pIdx;
-                            auto& mem = snap.charSlotMemory[snap.fighterId];
-                            mem.costumeCategory = static_cast<int>(CostumeCategory::Preset);
-                            mem.presetCostumeType = pIdx;
-                            changed = true;
-                            needCharRefresh = true;
-                        }
-                        if (isFav) {
-                            const float lineH = ImGui::GetTextLineHeight();
-                            DrawGoldStar(ImVec2(rowMin.x + 6.5f, rowMin.y + lineH * 0.5f), 4.6f);
-                        }
-                        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                            if (isFav) snap.favoriteOutfits.erase(favKey);
-                            else       snap.favoriteOutfits.insert(favKey);
-                            changed = true;
-                        }
-                        if (ImGui::IsItemHovered() && !activeFighterCode.empty()) {
-                            const int32_t presetCt = slotsMatchFighter ? slotSnap.presets[pIdx].costumeType : -1;
-                            const std::string thumbPath = LookupPresetSlotThumbAssetPath(snap.fighterId, pIdx, activeFighterCode, presetCt);
-                            ImTextureID texId = static_cast<ImTextureID>(0);
-                            float tw = 0.0f, th = 0.0f;
-                            if (!thumbPath.empty() && EnsureUeTexturePreview(thumbPath, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                                ImGui::BeginTooltip();
-                                ImGui::Text("%s", buf);
-                                const float dispH = 136.0f;
-                                ImGui::Image(texId, ImVec2(dispH * (tw / th), dispH));
-                                ImGui::TextDisabled(isFav ? "Right-click to unfavorite" : "Right-click to favorite");
-                                ImGui::EndTooltip();
-                            }
-                        }
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                        };
-                    for (int pIdx : favP) drawPresetRow(pIdx, true);
-                    if (!favP.empty() && !otherP.empty()) ImGui::Separator();
-                    for (int pIdx : otherP) drawPresetRow(pIdx, false);
-                    ImGui::EndCombo();
-                }
-                drawPrevNextOutfitBtns("Preset", sourceOpts.size() > 1
-                    ? "Choose from Default 01-04, or switch Outfit Source to use populated Custom or Shared slots. Right-click any outfit to favorite."
-                    : "Choose from Default 01-04. Right-click any outfit to favorite.");
-            }
-            else if (snap.costumeCategory == static_cast<int>(CostumeCategory::CustomSlot) && !filledCustom.empty()) {
-                if (std::find(filledCustom.begin(), filledCustom.end(), snap.customSlotIndex) == filledCustom.end()) {
-                    snap.customSlotIndex = filledCustom.front();
-                    if (g_pathACustomSavesReady.load(std::memory_order_acquire)) {
-                        snap.charSlotMemory[snap.fighterId].customSlotIndex = snap.customSlotIndex;
-                        changed = true;
-                        needCharRefresh = true;
-                    }
-                }
-                char slotPreview[96]{};
-                std::snprintf(slotPreview, sizeof(slotPreview), "Custom Slot %02d", snap.customSlotIndex + 1);
-                ImGui::SetNextItemWidth(comboW);
-                if (ImGui::BeginCombo("##CustomSlotCombo", slotPreview)) {
-                    std::vector<int> favC, otherC;
-                    for (int sIdx : filledCustom) {
-                        const std::string favKey = std::to_string(snap.fighterId) + "_C" + std::to_string(sIdx + 1);
-                        if (snap.favoriteOutfits.find(favKey) != snap.favoriteOutfits.end()) favC.push_back(sIdx);
-                        else otherC.push_back(sIdx);
-                    }
-                    auto drawCustomRow = [&](int sIdx, bool isFav) {
-                        char buf[96]{};
-                        std::snprintf(buf, sizeof(buf), "Custom Slot %02d", sIdx + 1);
-                        const std::string favKey = std::to_string(snap.fighterId) + "_C" + std::to_string(sIdx + 1);
-                        const std::string disp = isFav ? (std::string("   ") + buf) : std::string(buf);
-                        const bool isSel = (snap.customSlotIndex == sIdx);
-                        const ImVec2 rowMin = ImGui::GetCursorScreenPos();
-                        if (ImGui::Selectable((disp + "##c_" + std::to_string(sIdx)).c_str(), isSel)) {
-                            snap.customSlotIndex = sIdx;
-                            auto& mem = snap.charSlotMemory[snap.fighterId];
-                            mem.costumeCategory = static_cast<int>(CostumeCategory::CustomSlot);
-                            mem.customSlotIndex = sIdx;
-                            changed = true;
-                            needCharRefresh = true;
-                        }
-                        if (isFav) {
-                            const float lineH = ImGui::GetTextLineHeight();
-                            DrawGoldStar(ImVec2(rowMin.x + 6.5f, rowMin.y + lineH * 0.5f), 4.6f);
-                        }
-                        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                            if (isFav) snap.favoriteOutfits.erase(favKey);
-                            else       snap.favoriteOutfits.insert(favKey);
-                            changed = true;
-                        }
-                        if (ImGui::IsItemHovered()) {
-                            ImGui::BeginTooltip();
-                            ImGui::Text("%s", buf);
-                            drawThumbPreview(snap.fighterId, sIdx, 136.0f);
-                            ImGui::TextDisabled(isFav ? "Right-click to unfavorite" : "Right-click to favorite");
-                            ImGui::EndTooltip();
-                        }
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                        };
-                    for (int sIdx : favC) drawCustomRow(sIdx, true);
-                    if (!favC.empty() && !otherC.empty()) ImGui::Separator();
-                    for (int sIdx : otherC) drawCustomRow(sIdx, false);
-                    ImGui::EndCombo();
-                }
-                drawPrevNextOutfitBtns("Custom Slot", "Shows only populated personal customization slots for this character. Hover to preview, right-click to favorite.");
-            }
-            else if (!filledShared.empty()) {
-                if (std::find(filledShared.begin(), filledShared.end(), snap.sharedSlotIndex) == filledShared.end()) {
-                    snap.sharedSlotIndex = filledShared.front();
-                    if (g_pathACustomSavesReady.load(std::memory_order_acquire)) {
-                        snap.charSlotMemory[snap.fighterId].sharedSlotIndex = snap.sharedSlotIndex;
-                        changed = true;
-                        needCharRefresh = true;
-                    }
-                }
-                char sharedPreview[96]{};
-                std::snprintf(sharedPreview, sizeof(sharedPreview), "Shared Slot %02d", snap.sharedSlotIndex + 1);
-                ImGui::SetNextItemWidth(comboW);
-                if (ImGui::BeginCombo("##SharedSlotCombo", sharedPreview)) {
-                    std::vector<int> favS, otherS;
-                    for (int sIdx : filledShared) {
-                        const std::string favKey = std::to_string(snap.fighterId) + "_S" + std::to_string(sIdx + 1);
-                        if (snap.favoriteOutfits.find(favKey) != snap.favoriteOutfits.end()) favS.push_back(sIdx);
-                        else otherS.push_back(sIdx);
-                    }
-                    auto drawSharedRow = [&](int sIdx, bool isFav) {
-                        char buf[96]{};
-                        std::snprintf(buf, sizeof(buf), "Shared Slot %02d", sIdx + 1);
-                        const std::string favKey = std::to_string(snap.fighterId) + "_S" + std::to_string(sIdx + 1);
-                        const std::string disp = isFav ? (std::string("   ") + buf) : std::string(buf);
-                        const bool isSel = (snap.sharedSlotIndex == sIdx);
-                        const ImVec2 rowMin = ImGui::GetCursorScreenPos();
-                        if (ImGui::Selectable((disp + "##s_" + std::to_string(sIdx)).c_str(), isSel)) {
-                            snap.sharedSlotIndex = sIdx;
-                            auto& mem = snap.charSlotMemory[snap.fighterId];
-                            mem.costumeCategory = static_cast<int>(CostumeCategory::SharedSlot);
-                            mem.sharedSlotIndex = sIdx;
-                            changed = true;
-                            needCharRefresh = true;
-                        }
-                        if (isFav) {
-                            const float lineH = ImGui::GetTextLineHeight();
-                            DrawGoldStar(ImVec2(rowMin.x + 6.5f, rowMin.y + lineH * 0.5f), 4.6f);
-                        }
-                        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                            if (isFav) snap.favoriteOutfits.erase(favKey);
-                            else       snap.favoriteOutfits.insert(favKey);
-                            changed = true;
-                        }
-                        if (ImGui::IsItemHovered()) {
-                            ImGui::BeginTooltip();
-                            ImGui::Text("%s", buf);
-                            drawThumbPreview(60 + (sIdx / 10), sIdx % 10, 136.0f);
-                            ImGui::TextDisabled(isFav ? "Right-click to unfavorite" : "Right-click to favorite");
-                            ImGui::EndTooltip();
-                        }
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                        };
-                    for (int sIdx : favS) drawSharedRow(sIdx, true);
-                    if (!favS.empty() && !otherS.empty()) ImGui::Separator();
-                    for (int sIdx : otherS) drawSharedRow(sIdx, false);
-                    ImGui::EndCombo();
-                }
-                drawPrevNextOutfitBtns("Shared Slot", "Shows only populated Shared Customization slots for this character. Hover to preview, right-click to favorite.");
-            }
-        }
-        ImGui::EndDisabled();
-
-        ImGui::Separator();
-
-        // Camera Angle Selector (Main Menu tab order: 0, 1, 2, 3, 5, 6, 4)
-        const int activeCamIdx = std::clamp(snap.selectedCamera, 0, kNumCameras - 1);
-        const int activeCam00Var = (activeCamIdx == 0) ? g_activeCam00Variant.load(std::memory_order_acquire) : 0;
-        const bool activeCam00HasVariants = (activeCamIdx == 0) && g_activeCam00HasVariants.load(std::memory_order_acquire);
-        const int32_t activeProfFighterId = GetActiveProfileFighterId(snap);
-        const std::string activeProfSlotTag = GetActiveOutfitSlotTag(snap);
-        const std::string activeProfFighterLabel = GetFighterLabelById(activeProfFighterId);
-        const std::string activeProfSlotLabel = GetOutfitSlotFriendlyName(activeProfSlotTag);
-        const std::string activeCamProfileLabel = FormatCameraProfileLabel(activeCamIdx, activeCam00Var, activeCam00HasVariants);
-
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("Camera Angle:");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(205.0f);
-        if (ImGui::BeginCombo("##CameraAngle", GetCameraDisplayLabel(activeCamIdx))) {
-            for (int dispIdx = 0; dispIdx < kNumCameras; ++dispIdx) {
-                const int seqNo = kCameraDisplayOrder[dispIdx];
-                const bool isSel = (snap.selectedCamera == seqNo);
-                if (ImGui::Selectable(GetCameraDisplayLabel(seqNo), isSel)) {
-                    snap.selectedCamera = seqNo;
-                    changed = true;
-                    needCamApply = true;
-                }
-                if (isSel) ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        HelpMarker("Camera Settings and Lighting & Scene Settings are saved separately per character, per outfit slot (Preset, Custom, or Shared), per camera angle (including per Title Screen camera variant when a character has multiple), and per Steam account.");
-
-        CameraLightingProfile profCopy = GetCameraProfileCopy(snap, activeProfFighterId, activeProfSlotTag, activeCamIdx, activeCam00Var);
-        bool profModified = false;
-
-        if (ImGui::CollapsingHeader("Camera & Lighting Settings")) {
-            ImGui::TextDisabled("Profile: %s | %s | %s",
-                activeProfFighterLabel.c_str(), activeProfSlotLabel.c_str(), activeCamProfileLabel.c_str());
-            ImGui::TextDisabled("Tip: Right-click any slider to reset | Ctrl+Click to type exact value");
-
-            auto sliderReset = [&](const char* label, float* val, float minV, float maxV, const char* fmt, float defVal) {
-                if (ImGui::SliderFloat(label, val, minV, maxV, fmt)) profModified = true;
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                    *val = defVal;
-                    profModified = true;
-                }
-                if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) {
-                    ImGui::SetTooltip("Right-click to reset | Ctrl+Click to type exact value");
-                }
-                };
-
-            sliderReset("Camera Height", &profCopy.camHeight, -150.0f, 150.0f, "%.1f", 0.0f);
-            sliderReset("Camera Rotation", &profCopy.camRotation, -180.0f, 180.0f, "%.1f deg", 0.0f);
-            sliderReset("Camera Distance", &profCopy.camDistance, -200.0f, 200.0f, "%.1f", 0.0f);
-            sliderReset("Camera Horizontal", &profCopy.camHorizontal, -150.0f, 150.0f, "%.1f", 0.0f);
-            const char* apFmt = (profCopy.aperture <= 0.05f) ? "0.0 (Vanilla)" : "%.1f";
-            sliderReset("Aperture", &profCopy.aperture, 0.0f, 22.0f, apFmt, 0.0f);
-
-            ImGui::Separator();
-
-            sliderReset("Light Rotation", &profCopy.lightRotation, -180.0f, 180.0f, "%.1f deg", 0.0f);
-            sliderReset("Light Height", &profCopy.lightHeight, -150.0f, 150.0f, "%.1f", 0.0f);
-            sliderReset("Light Distance", &profCopy.lightDistance, -200.0f, 200.0f, "%.1f", 0.0f);
-            sliderReset("Scene Brightness", &profCopy.sceneBrightness, -5.0f, 5.0f, "%.2f", 0.0f);
-            const char* skyFmt = (std::fabs(profCopy.skyLightIntensity - 30.0f) <= 0.05f) ? "30.0 (Vanilla)" : "%.1f";
-            sliderReset("SkyLight Intensity", &profCopy.skyLightIntensity, 0.0f, 150.0f, skyFmt, 30.0f);
-            sliderReset("Smoke Offset", &profCopy.smokeOffset, -300.0f, 300.0f, "%.1f", 0.0f);
-
-            if (ImGui::Button("Reset Profile (This Slot & Angle)")) {
-                profCopy = CameraLightingProfile{};
-                profModified = true;
-            }
-            ImGui::SameLine();
-            HelpMarker("Resets all Camera and Lighting & Scene settings for the currently active character, outfit slot, and camera angle back to default.");
-        }
-
-        if (ImGui::CollapsingHeader("Camera & Lighting Presets")) {
-            // 1. Copy current Camera & Lighting profile to another Camera Angle (or all angles)
-            static int s_copyTargetCam = 0;
-            ImGui::TextDisabled("Copy Current Profile (%s | %s | %s)",
-                activeProfFighterLabel.c_str(), activeProfSlotLabel.c_str(), activeCamProfileLabel.c_str());
-
-            ImGui::SetNextItemWidth(190.0f);
-            if (ImGui::BeginCombo("##CopyTargetCam", GetCameraDisplayLabel(s_copyTargetCam))) {
-                for (int dispIdx = 0; dispIdx < kNumCameras; ++dispIdx) {
-                    const int seqNo = kCameraDisplayOrder[dispIdx];
-                    const bool isSel = (s_copyTargetCam == seqNo);
-                    if (ImGui::Selectable(GetCameraDisplayLabel(seqNo), isSel)) {
-                        s_copyTargetCam = seqNo;
-                    }
-                    if (isSel) ImGui::SetItemDefaultFocus();
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Copy to Angle")) {
-                const int dstVar = (s_copyTargetCam == 0) ? activeCam00Var : 0;
-                GetOrCreateCameraProfile(snap, activeProfFighterId, activeProfSlotTag, s_copyTargetCam, dstVar) = profCopy;
-                changed = true;
-                if (snap.showStatusToast) {
-                    PushStatusToast("Copied profile to " + FormatCameraProfileLabel(s_copyTargetCam, dstVar, s_copyTargetCam == 0 && activeCam00HasVariants));
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("All Angles")) {
-                for (int c = 0; c < kNumCameras; ++c) {
-                    GetOrCreateCameraProfile(snap, activeProfFighterId, activeProfSlotTag, c, (c == 0) ? activeCam00Var : 0) = profCopy;
-                }
-                changed = true;
-                if (snap.showStatusToast) {
-                    PushStatusToast("Copied profile to all camera angles");
-                }
-            }
-
-            // 2. Copy current Camera & Lighting profile to another Outfit of this character (or all outfits)
-            struct OutfitTarget { std::string tag; std::string label; };
-            std::vector<OutfitTarget> charOutfits;
-            charOutfits.reserve(44);
-            for (int p = 0; p < kMaxPresets; ++p) {
-                charOutfits.push_back({ "P" + std::to_string(p + 1), FormatTwoDigitSlotLabel("Default", p + 1) });
-            }
-            if (g_pathACustomSavesReady.load(std::memory_order_acquire)) {
-                PathASlotIndex idxCopy{};
-                {
-                    std::lock_guard<std::mutex> lock(g_pathASlotIndexMutex);
-                    idxCopy = g_pathASlotIndex;
-                }
-                if (idxCopy.ready) {
-                    if (activeProfFighterId >= 0 && activeProfFighterId < 60) {
-                        for (int s = 0; s < kMaxCustomSlots; ++s) {
-                            if (idxCopy.customFilled[activeProfFighterId][s]) {
-                                charOutfits.push_back({ "C" + std::to_string(s + 1), FormatTwoDigitSlotLabel("Custom Slot", s + 1) });
-                            }
-                        }
-                    }
-                    for (int s = 0; s < kMaxSharedSlots; ++s) {
-                        if (!idxCopy.sharedFilled[s]) continue;
-                        if (SharedSlotHiddenFor(idxCopy, s, activeProfFighterId)) continue;
-                        charOutfits.push_back({ "S" + std::to_string(s + 1), FormatTwoDigitSlotLabel("Shared Slot", s + 1) });
-                    }
-                }
-            }
-
-            static int s_copyTargetOutfitIdx = 0;
-            if (s_copyTargetOutfitIdx >= static_cast<int>(charOutfits.size())) s_copyTargetOutfitIdx = 0;
-            ImGui::SetNextItemWidth(175.0f);
-            if (ImGui::BeginCombo("##CopyTargetOutfit", charOutfits[s_copyTargetOutfitIdx].label.c_str())) {
-                for (int i = 0; i < static_cast<int>(charOutfits.size()); ++i) {
-                    const bool isSel = (i == s_copyTargetOutfitIdx);
-                    if (ImGui::Selectable(charOutfits[i].label.c_str(), isSel)) {
-                        s_copyTargetOutfitIdx = i;
-                    }
-                    if (isSel) ImGui::SetItemDefaultFocus();
-                }
-                ImGui::EndCombo();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Copy to Outfit")) {
-                const auto& dst = charOutfits[s_copyTargetOutfitIdx];
-                GetOrCreateCameraProfile(snap, activeProfFighterId, dst.tag, activeCamIdx, activeCam00Var) = profCopy;
-                changed = true;
-                if (snap.showStatusToast) {
-                    PushStatusToast("Copied profile to " + dst.label);
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("All Outfits")) {
-                for (const auto& dst : charOutfits) {
-                    GetOrCreateCameraProfile(snap, activeProfFighterId, dst.tag, activeCamIdx, activeCam00Var) = profCopy;
-                }
-                changed = true;
-                if (snap.showStatusToast) {
-                    PushStatusToast("Copied profile to all outfits of " + activeProfFighterLabel);
-                }
-            }
-
-            ImGui::Separator();
-
-            // 3. Human-readable .txt Preset Import / Export (Presets\ only, auto-refreshed)
-            if (!g_presetTxtScanned) RefreshPresetTxtFileList();
-            PollPresetsFolderAutoRefresh();
-
-            static bool        s_showAllPresets = false;
-            static bool        s_openOverwritePopup = false;
-            static std::string s_pendingOverwriteFileMsg;
-            static bool        s_openRestoreBackupPopup = false;
-            static std::string s_pendingRestoreFolder;
-            static std::string s_pendingRestoreLabel;
-
-            std::string dataParentPrefix;
-            if (!g_modulePathW.empty()) {
-                const size_t fileSlash = g_modulePathW.find_last_of(L"\\/");
-                if (fileSlash != std::wstring::npos && fileSlash > 0) {
-                    const size_t parentSlash = g_modulePathW.find_last_of(L"\\/", fileSlash - 1);
-                    const std::wstring parentDir = (parentSlash != std::wstring::npos)
-                        ? g_modulePathW.substr(parentSlash + 1, fileSlash - parentSlash - 1)
-                        : g_modulePathW.substr(0, fileSlash);
-                    if (!parentDir.empty()) {
-                        dataParentPrefix = WideToUtf8(parentDir) + "\\";
-                    }
-                }
-            }
-
-            ImGui::TextDisabled("Presets");
-            if (ImGui::Button("Export Current")) {
-                std::string fileNameOnly;
-                const std::string targetRel = BuildPresetRelativePath(
-                    "Presets", activeProfFighterLabel, activeProfSlotTag,
-                    activeCamIdx, activeCam00Var, activeCam00HasVariants, fileNameOnly);
-                if (PresetFileExists(targetRel)) {
-                    s_pendingOverwriteFileMsg = fileNameOnly;
-                    s_openOverwritePopup = true;
-                }
-                else {
-                    std::string exportedName;
-                    if (ExportCameraProfileToTxt(activeProfFighterId, activeProfFighterLabel, activeProfSlotTag,
-                        activeCamIdx, profCopy, exportedName, activeCam00Var, activeCam00HasVariants))
-                    {
-                        if (snap.showStatusToast) {
-                            PushStatusToast("Exported preset: " + exportedName);
-                        }
-                    }
-                    else if (snap.showStatusToast) {
-                        PushStatusToast("Failed to export preset");
-                    }
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Open Folder")) {
-                EnsureDirRecursive(g_presetsDirW);
-                g_pendingShellUrl = WideToUtf8(g_presetsDirW);
-            }
-            ImGui::SameLine();
-            {
-                const std::string presetsLocLabel = dataParentPrefix + "TekkenCustomTitleScreen\\Presets\\";
-                const std::string helpMsg =
-                    "Exports the active character/outfit/camera preset to a human-readable .txt file inside " +
-                    presetsLocLabel + "<Character>\\<Camera>\\.\n\n"
-                    "You can edit values in a text editor or share .txt files with others. The list auto-refreshes when files change.";
-                HelpMarker(helpMsg.c_str());
-            }
-
-            if (s_openOverwritePopup) {
-                ImGui::OpenPopup("Overwrite Existing Preset?##OverwritePresetModal");
-                s_openOverwritePopup = false;
-            }
-            if (ImGui::BeginPopupModal("Overwrite Existing Preset?##OverwritePresetModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                ImGui::Text("A preset file with this name already exists:");
-                ImGui::TextDisabled("%s", s_pendingOverwriteFileMsg.c_str());
-                ImGui::Text("Do you want to overwrite it?");
-                ImGui::Separator();
-                if (ImGui::Button("Overwrite", ImVec2(110.0f, 0.0f))) {
-                    std::string exportedName;
-                    if (ExportCameraProfileToTxt(activeProfFighterId, activeProfFighterLabel, activeProfSlotTag,
-                        activeCamIdx, profCopy, exportedName, activeCam00Var, activeCam00HasVariants))
-                    {
-                        if (snap.showStatusToast) {
-                            PushStatusToast("Overwrote preset: " + exportedName);
-                        }
-                    }
-                    else if (snap.showStatusToast) {
-                        PushStatusToast("Failed to overwrite preset");
-                    }
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::EndPopup();
-            }
-
-            ImGui::Checkbox("Show all presets", &s_showAllPresets);
-            ImGui::SameLine();
-            HelpMarker("When unchecked, only presets matching the active character and camera angle are shown (outfit slot is not locked).\n\nCheck to show all presets across characters and cameras inside Presets\\.");
-
-            std::vector<const PresetTxtEntry*> visibleEntries;
-            visibleEntries.reserve(g_presetTxtFiles.size());
-            int selectedVisibleIdx = 0;
-            for (const auto& entry : g_presetTxtFiles) {
-                if (!s_showAllPresets) {
-                    if (!entry.hasMetadata) continue;
-                    if (entry.fighterId != activeProfFighterId) continue;
-                    if (entry.camIdx != activeCamIdx) continue;
-                    if (activeCamIdx == 0 && entry.camVariant != activeCam00Var) continue;
-                }
-                if (entry.relPath == g_selectedPresetRelPath) {
-                    selectedVisibleIdx = static_cast<int>(visibleEntries.size());
-                }
-                visibleEntries.push_back(&entry);
-            }
-
-            if (visibleEntries.empty()) {
-                if (s_showAllPresets) {
-                    ImGui::TextDisabled("No .txt presets found in TekkenCustomTitleScreen\\Presets\\");
-                }
-                else {
-                    ImGui::TextDisabled("No compatible .txt presets for %s / %s",
-                        activeProfFighterLabel.c_str(), activeCamProfileLabel.c_str());
-                }
-            }
-            else {
-                selectedVisibleIdx = std::clamp(selectedVisibleIdx, 0, static_cast<int>(visibleEntries.size()) - 1);
-                const PresetTxtEntry* curEntry = visibleEntries[selectedVisibleIdx];
-                g_selectedPresetRelPath = curEntry->relPath;
-
-                ImGui::SetNextItemWidth(285.0f);
-                if (ImGui::BeginCombo("##PresetTxtCombo", curEntry->displayLabel.c_str())) {
-                    for (int i = 0; i < static_cast<int>(visibleEntries.size()); ++i) {
-                        const PresetTxtEntry* e = visibleEntries[i];
-                        const bool isSel = (i == selectedVisibleIdx);
-                        if (ImGui::Selectable(e->displayLabel.c_str(), isSel)) {
-                            g_selectedPresetRelPath = e->relPath;
-                            curEntry = e;
-                        }
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Import")) {
-                    const std::string relPath = curEntry->relPath;
-                    const std::string dispName = curEntry->displayLabel;
-                    CameraLightingProfile imported{};
-                    bool hasMeta = false;
-                    int32_t impFid = -1;
-                    int impCam = -1;
-                    int impVar = 0;
-                    if (ImportCameraProfileFromTxt(relPath, imported, &hasMeta, &impFid, &impCam, &impVar)) {
-                        const bool isMismatch = hasMeta && (
-                            impFid != activeProfFighterId ||
-                            impCam != activeCamIdx ||
-                            (activeCamIdx == 0 && impVar != activeCam00Var));
-                        profCopy = imported;
-                        profModified = true;
-                        if (snap.showStatusToast) {
-                            PushStatusToast(std::string(isMismatch ? "Imported (cross-character/camera): " : "Imported preset: ") + dispName);
-                        }
-                    }
-                    else if (snap.showStatusToast) {
-                        PushStatusToast("Failed to import preset: " + dispName);
-                    }
-                }
-            }
-
-            // 4. Full Backups (Backups\ only, timestamped snapshots)
-            ImGui::Separator();
-            ImGui::TextDisabled("Backups");
-
-            if (ImGui::Button("Export All")) {
-                const int count = ExportAllModifiedCameraProfilesToBackup(snap);
-                if (snap.showStatusToast) {
-                    if (count > 0) {
-                        PushStatusToast("Exported " + std::to_string(count) + " presets");
-                    }
-                    else if (count == 0) {
-                        PushStatusToast("No modified presets to export");
-                    }
-                    else {
-                        PushStatusToast("Failed to export presets");
-                    }
-                }
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Open Backups")) {
-                EnsureDirRecursive(g_backupsDirW);
-                g_pendingShellUrl = WideToUtf8(g_backupsDirW);
-            }
-            ImGui::SameLine();
-            {
-                const std::string backupsLocLabel = dataParentPrefix + "TekkenCustomTitleScreen\\Backups\\";
-                const std::string helpMsg =
-                    "Export All saves every edited Camera & Lighting profile into a timestamped snapshot folder inside " +
-                    backupsLocLabel + ".\n\n"
-                    "Select any snapshot below and click Restore Backup to restore all saved profiles back to their original character, outfit slot, and camera angle.";
-                HelpMarker(helpMsg.c_str());
-            }
-
-            if (g_backupSnapshots.empty()) {
-                ImGui::TextDisabled("No backups found in TekkenCustomTitleScreen\\Backups\\");
-            }
-            else {
-                int selectedBackupIdx = 0;
-                for (int i = 0; i < static_cast<int>(g_backupSnapshots.size()); ++i) {
-                    if (g_backupSnapshots[i].folderName == g_selectedBackupFolder) {
-                        selectedBackupIdx = i;
-                        break;
-                    }
-                }
-                const BackupSnapshotEntry* curBackup = &g_backupSnapshots[selectedBackupIdx];
-                g_selectedBackupFolder = curBackup->folderName;
-
-                ImGui::SetNextItemWidth(250.0f);
-                if (ImGui::BeginCombo("##BackupSnapshotCombo", curBackup->displayLabel.c_str())) {
-                    for (int i = 0; i < static_cast<int>(g_backupSnapshots.size()); ++i) {
-                        const BackupSnapshotEntry* b = &g_backupSnapshots[i];
-                        const bool isSel = (i == selectedBackupIdx);
-                        if (ImGui::Selectable(b->displayLabel.c_str(), isSel)) {
-                            g_selectedBackupFolder = b->folderName;
-                            curBackup = b;
-                        }
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Restore Backup")) {
-                    s_pendingRestoreFolder = curBackup->folderName;
-                    s_pendingRestoreLabel = curBackup->displayLabel;
-                    s_openRestoreBackupPopup = true;
-                }
-            }
-
-            if (s_openRestoreBackupPopup) {
-                ImGui::OpenPopup("Restore Backup?##RestoreBackupModal");
-                s_openRestoreBackupPopup = false;
-            }
-            if (ImGui::BeginPopupModal("Restore Backup?##RestoreBackupModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                ImGui::Text("Restore all presets from this backup snapshot?");
-                ImGui::TextDisabled("%s", s_pendingRestoreLabel.c_str());
-                ImGui::TextWrapped("Matching character/outfit/camera profiles will be overwritten.");
-                ImGui::Separator();
-                if (ImGui::Button("Restore", ImVec2(110.0f, 0.0f))) {
-                    const int restored = RestoreBackupSnapshot(s_pendingRestoreFolder, snap);
-                    if (restored > 0) {
-                        profCopy = GetCameraProfileCopy(snap, activeProfFighterId, activeProfSlotTag, activeCamIdx, activeCam00Var);
-                        changed = true;
-                        if (snap.showStatusToast) {
-                            PushStatusToast("Restored " + std::to_string(restored) + (restored == 1 ? " preset from backup" : " presets from backup"));
-                        }
-                    }
-                    else if (snap.showStatusToast) {
-                        PushStatusToast("Failed to restore backup");
-                    }
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::EndPopup();
-            }
-        }
-
-        if (profModified) {
-            GetOrCreateCameraProfile(snap, activeProfFighterId, activeProfSlotTag, activeCamIdx, activeCam00Var) = profCopy;
-            changed = true;
-        }
-
-        {
-            char favHeader[64]{};
-            std::snprintf(favHeader, sizeof(favHeader), "Favorites (%zu chars, %zu outfits)###FavoritesSection",
-                snap.favoriteFighters.size(), snap.favoriteOutfits.size());
-            if (ImGui::CollapsingHeader(favHeader)) {
-                const bool favJumpDisabled = (snap.scopeMode == static_cast<int>(ScopeMode::FollowMainMenuSettings));
-                if (snap.favoriteFighters.empty() && snap.favoriteOutfits.empty()) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                    ImGui::TextWrapped("No favorites yet. Right-click any character or outfit in the dropdowns above to star it.");
-                    ImGui::PopStyleColor();
-                }
-                else {
-                    if (favJumpDisabled) {
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                        ImGui::TextWrapped("Uncheck 'Sync with Main Menu Character Display Settings' to jump to favorites.");
-                        ImGui::PopStyleColor();
-                    }
-                    else {
-                        ImGui::TextDisabled("Click any favorite to equip it. Click [x] or right-click to remove.");
-                    }
-                    if (ImGui::SmallButton("Clear All Favorites##clearAllFavs")) {
-                        snap.favoriteFighters.clear();
-                        snap.favoriteOutfits.clear();
-                        changed = true;
-                    }
-
-                    if (!snap.favoriteFighters.empty()) {
-                        ImGui::Separator();
-                        ImGui::TextUnformatted("Favorite Characters:");
-                        std::vector<std::pair<std::string, int32_t>> sortedChars;
-                        sortedChars.reserve(snap.favoriteFighters.size());
-                        for (int32_t fid : snap.favoriteFighters) {
-                            sortedChars.emplace_back(GetFighterLabelById(fid), fid);
-                        }
-                        std::sort(sortedChars.begin(), sortedChars.end());
-
-                        int32_t removeCharId = -999;
-                        const float listH = std::min(125.0f, std::max(28.0f, static_cast<float>(sortedChars.size()) * 22.0f + 6.0f));
-                        ImGui::BeginChild("##FavCharsList", ImVec2(0.0f, listH), true);
-                        for (const auto& [label, fid] : sortedChars) {
-                            const bool isCur = (!favJumpDisabled && snap.fighterId == fid);
-                            const float rmW = 22.0f;
-                            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
-                            ImGui::BeginDisabled(favJumpDisabled);
-                            if (ImGui::Selectable(("   " + label + "##favc_" + std::to_string(fid)).c_str(), isCur, 0,
-                                ImVec2(std::max(60.0f, ImGui::GetContentRegionAvail().x - rmW - 6.0f), 0.0f)))
-                            {
-                                snap.fighterId = fid;
-                                auto itMem = snap.charSlotMemory.find(fid);
-                                if (itMem != snap.charSlotMemory.end() && itMem->second.costumeCategory >= 0) {
-                                    snap.costumeCategory = itMem->second.costumeCategory;
-                                    snap.presetCostumeType = std::clamp(itMem->second.presetCostumeType, 0, kMaxPresets - 1);
-                                    snap.customSlotIndex = std::clamp(itMem->second.customSlotIndex, 0, kMaxCustomSlots - 1);
-                                    snap.sharedSlotIndex = std::clamp(itMem->second.sharedSlotIndex, 0, kMaxSharedSlots - 1);
-                                }
-                                else {
-                                    snap.costumeCategory = static_cast<int>(CostumeCategory::Preset);
-                                    snap.presetCostumeType = 0;
-                                }
-                                changed = true;
-                                needCharRefresh = true;
-                            }
-                            ImGui::EndDisabled();
-                            DrawGoldStar(ImVec2(rowMin.x + 6.5f, rowMin.y + ImGui::GetTextLineHeight() * 0.5f), 4.6f);
-                            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                                removeCharId = fid;
-                            }
-                            if (ImGui::IsItemHovered()) {
-                                const std::string fCode = GetFighterCodeById(fid);
-                                ImTextureID texId = static_cast<ImTextureID>(0);
-                                float tw = 0.0f, th = 0.0f;
-                                if (!fCode.empty()) {
-                                    const std::string selPath = "/Game/UI/Rep_Texture/CS_Character_Thumb_Selected/T_UI_CS_Character_Thumb_Selected_" + fCode + ".T_UI_CS_Character_Thumb_Selected_" + fCode;
-                                    if (EnsureUeTexturePreview(selPath, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                                        ImGui::BeginTooltip();
-                                        ImGui::Text("%s", label.c_str());
-                                        const float dispH = 136.0f;
-                                        ImGui::Image(texId, ImVec2(dispH * (tw / th), dispH));
-                                        ImGui::TextDisabled("Click to select | Right-click to remove");
-                                        ImGui::EndTooltip();
-                                    }
-                                }
-                            }
-                            ImGui::SameLine(0.0f, 4.0f);
-                            if (ImGui::SmallButton(("x##rmfavc_" + std::to_string(fid)).c_str())) {
-                                removeCharId = fid;
-                            }
-                        }
-                        ImGui::EndChild();
-                        if (removeCharId != -999) {
-                            snap.favoriteFighters.erase(removeCharId);
-                            changed = true;
-                        }
-                    }
-
-                    if (!snap.favoriteOutfits.empty()) {
-                        ImGui::Separator();
-                        ImGui::TextUnformatted("Favorite Outfits:");
-                        struct FavOutfitRow {
-                            std::string key;
-                            std::string sortLabel;
-                            int32_t     fid = 0;
-                            char        kind = 'P';
-                            int         slot1Based = 1;
-                        };
-                        std::vector<FavOutfitRow> sortedOutfits;
-                        sortedOutfits.reserve(snap.favoriteOutfits.size());
-                        for (const auto& fk : snap.favoriteOutfits) {
-                            const size_t us = fk.find('_');
-                            if (us == std::string::npos || us + 2 > fk.size()) continue;
-                            try {
-                                const int32_t fid = std::stoi(fk.substr(0, us));
-                                const std::string tag = fk.substr(us + 1);
-                                const char kind = tag[0];
-                                const int num = std::stoi(tag.substr(1));
-                                FavOutfitRow r{};
-                                r.key = fk;
-                                r.fid = fid;
-                                r.kind = kind;
-                                r.slot1Based = num;
-                                r.sortLabel = GetFighterLabelById(fid) + " - " + GetOutfitSlotFriendlyName(tag);
-                                sortedOutfits.push_back(std::move(r));
-                            }
-                            catch (...) {}
-                        }
-                        std::sort(sortedOutfits.begin(), sortedOutfits.end(),
-                            [](const FavOutfitRow& a, const FavOutfitRow& b) { return a.sortLabel < b.sortLabel; });
-
-                        std::string removeOutfitKey;
-                        const float listH = std::min(150.0f, std::max(28.0f, static_cast<float>(sortedOutfits.size()) * 22.0f + 6.0f));
-                        ImGui::BeginChild("##FavOutfitsList", ImVec2(0.0f, listH), true);
-                        for (const auto& r : sortedOutfits) {
-                            const bool isCur = (!favJumpDisabled && snap.fighterId == r.fid && (
-                                (r.kind == 'P' && snap.costumeCategory == static_cast<int>(CostumeCategory::Preset) && snap.presetCostumeType == r.slot1Based - 1) ||
-                                (r.kind == 'C' && snap.costumeCategory == static_cast<int>(CostumeCategory::CustomSlot) && snap.customSlotIndex == r.slot1Based - 1) ||
-                                (r.kind == 'S' && snap.costumeCategory == static_cast<int>(CostumeCategory::SharedSlot) && snap.sharedSlotIndex == r.slot1Based - 1)));
-                            const float rmW = 22.0f;
-                            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
-                            ImGui::BeginDisabled(favJumpDisabled);
-                            if (ImGui::Selectable(("   " + r.sortLabel + "##favo_" + r.key).c_str(), isCur, 0,
-                                ImVec2(std::max(60.0f, ImGui::GetContentRegionAvail().x - rmW - 6.0f), 0.0f)))
-                            {
-                                snap.fighterId = r.fid;
-                                auto& mem = snap.charSlotMemory[r.fid];
-                                if (r.kind == 'P') {
-                                    snap.costumeCategory = static_cast<int>(CostumeCategory::Preset);
-                                    snap.presetCostumeType = std::clamp(r.slot1Based - 1, 0, kMaxPresets - 1);
-                                    mem.costumeCategory = snap.costumeCategory;
-                                    mem.presetCostumeType = snap.presetCostumeType;
-                                }
-                                else if (r.kind == 'C') {
-                                    snap.costumeCategory = static_cast<int>(CostumeCategory::CustomSlot);
-                                    snap.customSlotIndex = std::clamp(r.slot1Based - 1, 0, kMaxCustomSlots - 1);
-                                    mem.costumeCategory = snap.costumeCategory;
-                                    mem.customSlotIndex = snap.customSlotIndex;
-                                }
-                                else if (r.kind == 'S') {
-                                    snap.costumeCategory = static_cast<int>(CostumeCategory::SharedSlot);
-                                    snap.sharedSlotIndex = std::clamp(r.slot1Based - 1, 0, kMaxSharedSlots - 1);
-                                    mem.costumeCategory = snap.costumeCategory;
-                                    mem.sharedSlotIndex = snap.sharedSlotIndex;
-                                }
-                                changed = true;
-                                needCharRefresh = true;
-                            }
-                            ImGui::EndDisabled();
-                            DrawGoldStar(ImVec2(rowMin.x + 6.5f, rowMin.y + ImGui::GetTextLineHeight() * 0.5f), 4.6f);
-                            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                                removeOutfitKey = r.key;
-                            }
-                            if (ImGui::IsItemHovered()) {
-                                ImTextureID texId = static_cast<ImTextureID>(0);
-                                float tw = 0.0f, th = 0.0f;
-                                bool hasPreview = false;
-                                if (r.kind == 'P') {
-                                    const std::string fCode = GetFighterCodeById(r.fid);
-                                    const int pIdx = std::clamp(r.slot1Based - 1, 0, kMaxPresets - 1);
-                                    if (!fCode.empty()) {
-                                        const std::string thumbPath = LookupPresetSlotThumbAssetPath(r.fid, pIdx, fCode, -1);
-                                        if (!thumbPath.empty() && EnsureUeTexturePreview(thumbPath, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                                            hasPreview = true;
-                                        }
-                                    }
-                                }
-                                else if (r.kind == 'C') {
-                                    const int sIdx = std::clamp(r.slot1Based - 1, 0, kMaxCustomSlots - 1);
-                                    if (EnsureSlotThumbnailPreview(r.fid, sIdx, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                                        hasPreview = true;
-                                    }
-                                }
-                                else if (r.kind == 'S') {
-                                    const int sIdx = std::clamp(r.slot1Based - 1, 0, kMaxSharedSlots - 1);
-                                    if (EnsureSlotThumbnailPreview(60 + (sIdx / 10), sIdx % 10, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                                        hasPreview = true;
-                                    }
-                                }
-                                if (hasPreview) {
-                                    ImGui::BeginTooltip();
-                                    ImGui::Text("%s", r.sortLabel.c_str());
-                                    const float dispH = 136.0f;
-                                    ImGui::Image(texId, ImVec2(dispH * (tw / th), dispH));
-                                    ImGui::TextDisabled("Click to equip | Right-click to remove");
-                                    ImGui::EndTooltip();
-                                }
-                            }
-                            ImGui::SameLine(0.0f, 4.0f);
-                            if (ImGui::SmallButton(("x##rmfavo_" + r.key).c_str())) {
-                                removeOutfitKey = r.key;
-                            }
-                        }
-                        ImGui::EndChild();
-                        if (!removeOutfitKey.empty()) {
-                            snap.favoriteOutfits.erase(removeOutfitKey);
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (ImGui::CollapsingHeader("Randomize & Auto-Cycle")) {
-            const bool randDisabled = (snap.scopeMode == static_cast<int>(ScopeMode::FollowMainMenuSettings));
-            if (randDisabled) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-                ImGui::TextWrapped("Uncheck 'Sync with Main Menu Character Display Settings' to use Randomize & Auto-Cycle.");
-                ImGui::PopStyleColor();
-            }
-            ImGui::BeginDisabled(randDisabled);
-            if (ImGui::Checkbox("Enable Randomize on Boot", &snap.randomizeOnBoot)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Automatically picks a random character and outfit each time Tekken 8 launches, or cycles automatically while on the Title Screen.\n\nRight-click any Character or Outfit in the dropdowns above to mark it as a Favorite.");
-
-            if (ImGui::Button("Roll Random Now")) {
-                if (g_onTitleScreen.load(std::memory_order_acquire)) {
-                    g_controlsLockedSwap.store(true, std::memory_order_release);
-                }
-                g_pendingRollRandom.store(true, std::memory_order_release);
-            }
-
-            // Dynamic Include/Exclude Current Outfit button
-            {
-                const std::string curSlotTag = (snap.costumeCategory == static_cast<int>(CostumeCategory::Preset))
-                    ? ("P" + std::to_string(std::clamp(snap.presetCostumeType, 0, kMaxPresets - 1) + 1))
-                    : (snap.costumeCategory == static_cast<int>(CostumeCategory::CustomSlot))
-                    ? ("C" + std::to_string(std::clamp(snap.customSlotIndex, 0, kMaxCustomSlots - 1) + 1))
-                    : ("S" + std::to_string(std::clamp(snap.sharedSlotIndex, 0, kMaxSharedSlots - 1) + 1));
-                const std::string curOutfitKey = std::to_string(snap.fighterId) + "_" + curSlotTag;
-                const bool inList = (snap.randomizeOutfitList.find(curOutfitKey) != snap.randomizeOutfitList.end());
-                const bool isWL = (snap.randomizeListMode == 1);
-                const char* dynLabel = isWL
-                    ? (inList ? "Remove Current##dynRand" : "Include Current##dynRand")
-                    : (inList ? "Re-include Current##dynRand" : "Exclude Current##dynRand");
-                ImGui::SameLine();
-                if (ImGui::Button(dynLabel)) {
-                    if (inList) snap.randomizeOutfitList.erase(curOutfitKey);
-                    else        snap.randomizeOutfitList.insert(curOutfitKey);
-                    changed = true;
-                    if (snap.showStatusToast) {
-                        const char* verb = isWL
-                            ? (inList ? "Removed from Whitelist: " : "Added to Whitelist: ")
-                            : (inList ? "Removed from Blacklist: " : "Added to Blacklist: ");
-                        PushStatusToast(std::string(verb) + GetFighterLabelById(snap.fighterId) + " - " + GetOutfitSlotFriendlyName(curSlotTag));
-                    }
-                }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip(isWL
-                        ? "Quickly add or remove the current character & outfit from your Whitelist."
-                        : "Quickly exclude or re-include the current character & outfit in your Blacklist.");
-                }
-            }
-
-            const char* modeItems[] = { "Blacklist (Exclude Checked)", "Whitelist (Only Checked)" };
-            ImGui::SetNextItemWidth(220.0f);
-            if (ImGui::Combo("Filter Mode", &snap.randomizeListMode, modeItems, 2)) changed = true;
-
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("Outfit Pools:");
-            ImGui::SameLine();
-            if (ImGui::Checkbox("Presets##randP", &snap.randomizeIncludePresets)) changed = true;
-            ImGui::SameLine();
-            if (ImGui::Checkbox("Custom##randC", &snap.randomizeIncludeCustom)) changed = true;
-            ImGui::SameLine();
-            if (ImGui::Checkbox("Shared##randS", &snap.randomizeIncludeShared)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Choose which outfit categories can be rolled by the Randomizer: Default Presets (01-04), Character Custom Slots, and/or Shared Custom Slots.");
-
-            // Favorites Weighting & Favorites-Only Toggle
-            if (ImGui::Checkbox("Favorites Only##randFavOnly", &snap.randomizeFavoritesOnly)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Restricts random rolls to your starred Favorite Characters and Favorite Outfits. When unchecked, use Fav Weight (1x-5x) to make Favorites appear more frequently.");
-            if (!snap.randomizeFavoritesOnly) {
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(110.0f);
-                if (ImGui::SliderInt("Fav Weight##randFavW", &snap.randomizeFavoriteWeight, 1, 5, "%dx")) changed = true;
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("1x = equal odds. 2x-5x makes starred Favorites appear more often in rolls.");
-                }
-            }
-            ImGui::TextDisabled("Favorites: %zu chars, %zu outfits (manage in Favorites above)",
-                snap.favoriteFighters.size(), snap.favoriteOutfits.size());
-
-            // Randomize Camera Angle
-            ImGui::Separator();
-            if (ImGui::Checkbox("Randomize Camera Angle##randCam", &snap.randomizeCameraAngle)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Also picks a random camera angle from the checked angles below on boot, on Roll Random Now, or during Auto-Cycle.");
-            if (snap.randomizeCameraAngle) {
-                ImGui::Indent(12.0f);
-                if (ImGui::BeginTable("##RandCamGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
-                    for (int dispIdx = 0; dispIdx < kNumCameras; ++dispIdx) {
-                        const int seqNo = kCameraDisplayOrder[dispIdx];
-                        ImGui::TableNextColumn();
-                        bool camAllowed = ((snap.randomizeCameraMask & (1u << seqNo)) != 0);
-                        char cbLabel[64]{};
-                        std::snprintf(cbLabel, sizeof(cbLabel), "%s##randCam%d", kCameraPublicLabels[seqNo], seqNo);
-                        if (ImGui::Checkbox(cbLabel, &camAllowed)) {
-                            if (camAllowed) snap.randomizeCameraMask |= (1u << seqNo);
-                            else            snap.randomizeCameraMask &= ~(1u << seqNo);
-                            if ((snap.randomizeCameraMask & 0x7Fu) == 0) snap.randomizeCameraMask = (1u << seqNo);
-                            changed = true;
-                        }
-                    }
-                    ImGui::EndTable();
-                }
-                ImGui::Unindent(12.0f);
-            }
-
-            // Auto-Cycle / Slideshow Mode
-            ImGui::Separator();
-            if (ImGui::Checkbox("Auto-Cycle on Title Screen##autoCycle", &snap.autoCycleEnabled)) {
-                g_autoCycleLastActionMs.store(GetTickCount64(), std::memory_order_relaxed);
-                changed = true;
-            }
-            ImGui::SameLine();
-            HelpMarker("Automatically switches character/outfit every X minutes while idling on the Title Screen (pairs great with 'Keep Title Screen Up When Idle').\n\nAutomatically pauses whenever you leave the Title Screen or while this overlay is open.");
-            if (snap.autoCycleEnabled) {
-                ImGui::Indent(12.0f);
-                ImGui::SetNextItemWidth(160.0f);
-                if (ImGui::SliderFloat("Interval (min)##acInt", &snap.autoCycleIntervalMin, 0.5f, 30.0f, "%.1f min")) {
-                    g_autoCycleLastActionMs.store(GetTickCount64(), std::memory_order_relaxed);
-                    changed = true;
-                }
-                const char* acModes[] = { "Random (Respects Filters)", "Next Outfit", "Next Character" };
-                ImGui::SetNextItemWidth(190.0f);
-                if (ImGui::Combo("Cycle Mode##acMode", &snap.autoCycleMode, acModes, 3)) changed = true;
-                ImGui::TextDisabled("Status: Paused while overlay is open or off Title Screen");
-                ImGui::Unindent(12.0f);
-            }
-
-            ImGui::Separator();
-            ImGui::TextDisabled("%s: %zu characters, %zu outfits",
-                snap.randomizeListMode == 1 ? "Whitelisted" : "Blacklisted",
-                snap.randomizeCharList.size(), snap.randomizeOutfitList.size());
-
-            // Character Filter List (compact scrollable child)
-            std::vector<FighterEntry> randRoster;
-            {
-                std::lock_guard<std::mutex> lock(g_rosterMutex);
-                randRoster = g_roster;
-            }
-            if (ImGui::TreeNode("Filter Characters")) {
-                if (ImGui::SmallButton("Clear Characters")) {
-                    snap.randomizeCharList.clear();
-                    changed = true;
-                }
-                ImGui::BeginChild("##RandCharList", ImVec2(0.0f, 150.0f), true);
-                for (const auto& f : randRoster) {
-                    bool checked = (snap.randomizeCharList.find(f.id) != snap.randomizeCharList.end());
-                    if (ImGui::Checkbox(f.label.c_str(), &checked)) {
-                        if (checked) snap.randomizeCharList.insert(f.id);
-                        else         snap.randomizeCharList.erase(f.id);
-                        changed = true;
-                    }
-                }
-                ImGui::EndChild();
-                ImGui::TreePop();
-            }
-
-            // Per-Character Outfit Filter List (Default 1-4, populated Custom Slots, populated Shared Slots)
-            if (ImGui::TreeNode("Filter Character Outfits")) {
-                static int32_t s_randOutfitFighterId = -1;
-                if (s_randOutfitFighterId < 0) s_randOutfitFighterId = snap.fighterId;
-                const std::string rfLabel = GetFighterLabelById(s_randOutfitFighterId);
-                ImGui::SetNextItemWidth(210.0f);
-                if (ImGui::BeginCombo("Fighter##RandOutfitFighter", rfLabel.c_str())) {
-                    for (const auto& f : randRoster) {
-                        const bool isSel = (f.id == s_randOutfitFighterId);
-                        if (ImGui::Selectable(f.label.c_str(), isSel)) {
-                            s_randOutfitFighterId = f.id;
-                        }
-                        if (isSel) ImGui::SetItemDefaultFocus();
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Clear All Outfits")) {
-                    snap.randomizeOutfitList.clear();
-                    changed = true;
-                }
-
-                PathASlotIndex idxSnapRand{};
-                const bool randSavesReady = g_pathACustomSavesReady.load(std::memory_order_acquire);
-                if (randSavesReady) {
-                    std::lock_guard<std::mutex> lock(g_pathASlotIndexMutex);
-                    idxSnapRand = g_pathASlotIndex;
-                }
-
-                auto drawOutfitFilterCheckbox = [&](const std::string& tag, const std::string& label, int32_t thumbBank, int32_t thumbSub) {
-                    const std::string key = std::to_string(s_randOutfitFighterId) + "_" + tag;
-                    bool checked = (snap.randomizeOutfitList.find(key) != snap.randomizeOutfitList.end());
-                    if (ImGui::Checkbox((label + "##ro_" + key).c_str(), &checked)) {
-                        if (checked) snap.randomizeOutfitList.insert(key);
-                        else         snap.randomizeOutfitList.erase(key);
-                        changed = true;
-                    }
-                    if (thumbBank >= 0 && ImGui::IsItemHovered()) {
-                        ImTextureID texId = static_cast<ImTextureID>(0);
-                        float tw = 0.0f, th = 0.0f;
-                        if (EnsureSlotThumbnailPreview(thumbBank, thumbSub, texId, tw, th) && tw > 0.0f && th > 0.0f) {
-                            ImGui::BeginTooltip();
-                            ImGui::TextUnformatted(label.c_str());
-                            ImGui::Image(texId, ImVec2(120.0f * (tw / th), 120.0f));
-                            ImGui::EndTooltip();
-                        }
-                    }
-                    };
-
-                ImGui::BeginChild("##RandOutfitList", ImVec2(0.0f, 150.0f), true);
-                for (int p = 0; p < kMaxPresets; ++p) {
-                    drawOutfitFilterCheckbox("P" + std::to_string(p + 1), FormatTwoDigitSlotLabel("Default", p + 1), -1, -1);
-                }
-                if (randSavesReady && idxSnapRand.ready) {
-                    if (s_randOutfitFighterId >= 0 && s_randOutfitFighterId < 60) {
-                        for (int s = 0; s < kMaxCustomSlots; ++s) {
-                            if (idxSnapRand.customFilled[s_randOutfitFighterId][s]) {
-                                drawOutfitFilterCheckbox("C" + std::to_string(s + 1), FormatTwoDigitSlotLabel("Custom Slot", s + 1), s_randOutfitFighterId, s);
-                            }
-                        }
-                    }
-                    for (int s = 0; s < kMaxSharedSlots; ++s) {
-                        if (!idxSnapRand.sharedFilled[s]) continue;
-                        if (SharedSlotHiddenFor(idxSnapRand, s, s_randOutfitFighterId)) continue;
-                        drawOutfitFilterCheckbox("S" + std::to_string(s + 1), FormatTwoDigitSlotLabel("Shared Slot", s + 1), 60 + (s / 10), s % 10);
-                    }
-                }
-                ImGui::EndChild();
-                ImGui::TreePop();
-            }
-            ImGui::EndDisabled();
-        }
-        ImGui::EndDisabled(); // controlsLocked
-
-        ImGui::Separator();
-
-        // --- Collapsible Section: Notifications ---
-        if (ImGui::CollapsingHeader("Notifications")) {
-            ImGui::TextDisabled("Startup Confirmation Badge");
-
-            if (ImGui::Checkbox("Show Startup Badge", &snap.showStartupBadge)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Displays a brief confirmation badge on launch showing your Open Menu shortcut. Automatically stacks cleanly with other Tekken 8 ASI mods.");
-            if (ImGui::SliderInt("Badge Duration (sec)", &snap.startupBadgeSeconds, 1, 15)) changed = true;
-
-            static constexpr const char* kAnchorLabels[] = {
-                "Bottom-Left (Auto-Stack)",
-                "Bottom-Right (Auto-Stack)",
-                "Top-Left (Auto-Stack)",
-                "Top-Right (Auto-Stack)",
-                "Custom (Draggable)"
-            };
-            if (ImGui::Combo("Badge Position", &snap.badgeAnchor, kAnchorLabels, 5)) {
-                ReleaseBadgeSlot();
-                if (snap.badgeAnchor == static_cast<int>(BadgeAnchor::Custom)) {
-                    g_applyBadgeCustomPosOnce = true;
-                }
-                changed = true;
-            }
-            ImGui::SameLine();
-            HelpMarker("Auto-Stack corners coordinate automatically with other Tekken 8 ASI mods. Choose Custom (Draggable) to drag the preview badge anywhere on screen while this menu is open.");
-
-            if (snap.badgeAnchor == static_cast<int>(BadgeAnchor::Custom)) {
-                if (ImGui::Button("Reset Custom Badge Position")) {
-                    const float maxY = (std::max)(12.0f, io.DisplaySize.y - 20.0f);
-                    snap.badgeCustomX = 12;
-                    snap.badgeCustomY = static_cast<int>(std::clamp(io.DisplaySize.y - 52.0f, 12.0f, maxY));
-                    g_applyBadgeCustomPosOnce = true;
-                    changed = true;
-                }
-            }
-
-            ImGui::Separator();
-            ImGui::TextDisabled("Status Toast Overlay");
-
-            if (ImGui::Checkbox("Show Status Toast", &snap.showStatusToast)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Shows a brief toast notification when toggling Title Screen options, cycling camera angles, rolling random, or importing/exporting profiles.");
-            if (ImGui::SliderInt("Status Duration (sec)", &snap.statusToastSeconds, 1, 15)) changed = true;
-
-            static constexpr const char* kToastAnchorLabels[] = {
-                "Same as Startup Badge",
-                "Bottom-Left (Auto-Stack)",
-                "Bottom-Right (Auto-Stack)",
-                "Top-Left (Auto-Stack)",
-                "Top-Right (Auto-Stack)",
-                "Custom (Draggable)"
-            };
-            if (ImGui::Combo("Status Position", &snap.statusToastAnchor, kToastAnchorLabels, 6)) {
-                ReleaseToastSlot();
-                if (snap.statusToastAnchor == static_cast<int>(StatusToastAnchor::Custom)) {
-                    g_applyToastCustomPosOnce = true;
-                }
-                changed = true;
-            }
-            ImGui::SameLine();
-            HelpMarker("Follows the Startup Badge position by default, or select an independent corner/custom draggable position.");
-
-            if (snap.statusToastAnchor == static_cast<int>(StatusToastAnchor::Custom)) {
-                if (ImGui::Button("Reset Custom Status Position")) {
-                    const float maxY = (std::max)(12.0f, io.DisplaySize.y - 20.0f);
-                    snap.toastCustomX = 12;
-                    snap.toastCustomY = static_cast<int>(std::clamp(io.DisplaySize.y - 92.0f, 12.0f, maxY));
-                    g_applyToastCustomPosOnce = true;
-                    changed = true;
-                }
-            }
-        }
-
-        // --- Collapsible Section: Menu & Shortcuts (Open Menu always on; all other hotkeys toggleable) ---
-        if (ImGui::CollapsingHeader("Menu & Shortcuts")) {
-            {
-                OverlayState ovUi = GetOverlayStateCopy();
-                if (ImGui::Checkbox("Show Overlay Menu on Launch", &ovUi.showOnLaunch)) {
-                    {
-                        std::lock_guard<std::mutex> lock(g_overlayStateMutex);
-                        g_overlayState.showOnLaunch = ovUi.showOnLaunch;
-                    }
-                    SaveOverlayIni(ovUi);
-                }
-                ImGui::SameLine();
-                HelpMarker("When enabled, opens the overlay menu automatically on the Title Screen when the game starts. Stored in TekkenCustomTitleScreen\\overlay.ini along with the saved menu position.");
-            }
-            ImGui::Separator();
-
-            const int rebind = g_rebindMode.load(std::memory_order_relaxed);
-            const std::string heldMods = (rebind != 0) ? FormatHeldModifiers(CaptureCurrentModifiers()) : "";
-
-            // Open Menu is always enabled (no checkbox)
-            {
-                if (rebind == 2) {
-                    const std::string prompt = "Open Menu: " + heldMods + "Press key... (ESC to cancel)##rb2";
-                    if (ImGui::Button(prompt.c_str())) SetRebindMode(0);
-                }
-                else {
-                    const std::string label = "Open Menu Shortcut: " + KeyBindToString(snap.menuBind) + " (Rebind)##rb2";
-                    if (ImGui::Button(label.c_str())) SetRebindMode(2);
-                }
-                ImGui::SameLine();
-                HelpMarker("Opens or closes this overlay menu (always enabled). Supports single keys or modifier + key combinations (e.g. Shift + F2).");
-            }
-
-            ImGui::Separator();
-
-            auto drawToggleableShortcutRow = [&](const char* actionName, bool& enabledFlag, KeyBind& kb, int rbId, bool allowClear) {
-                char cbId[48]{};
-                std::snprintf(cbId, sizeof(cbId), "##enHotkey_%d", rbId);
-                if (ImGui::Checkbox(cbId, &enabledFlag)) {
-                    changed = true;
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                    ImGui::SetTooltip(enabledFlag ? "Shortcut enabled (click to disable)" : "Shortcut disabled (click to enable)");
-                }
-                ImGui::SameLine();
-
-                ImGui::BeginDisabled(!enabledFlag);
-                if (rebind == rbId) {
-                    const std::string prompt = std::string(actionName) + ": " + heldMods + "Press key... (ESC to cancel)##rb" + std::to_string(rbId);
-                    if (ImGui::Button(prompt.c_str())) SetRebindMode(0);
-                }
-                else {
-                    const std::string label = std::string(actionName) + ": " + KeyBindToString(kb) + " (Rebind)##rb" + std::to_string(rbId);
-                    if (ImGui::Button(label.c_str())) SetRebindMode(rbId);
-                }
-                if (allowClear && kb.vk > 0) {
-                    ImGui::SameLine();
-                    char clrBuf[24]{};
-                    std::snprintf(clrBuf, sizeof(clrBuf), "Clear##clr%d", rbId);
-                    if (ImGui::SmallButton(clrBuf)) {
-                        kb = { 0, MOD_NONE };
-                        resetShortcutsClicked = true;
-                        changed = true;
-                    }
-                }
-                ImGui::EndDisabled();
-                };
-
-            drawToggleableShortcutRow("Cycle Camera Angle", snap.enableCycleCameraBind, snap.cycleCameraBind, 3, true);
-            drawToggleableShortcutRow("Keep Title Screen Up When Idle", snap.enableToggleIdleBind, snap.toggleIdleBind, 4, true);
-            drawToggleableShortcutRow("Hide Title Screen UI", snap.enableToggleHideUIBind, snap.toggleHideUIBind, 5, true);
-            drawToggleableShortcutRow("Roll Random Now", snap.enableRollRandomBind, snap.rollRandomBind, 6, true);
-            drawToggleableShortcutRow("Previous Character", snap.enablePrevCharBind, snap.prevCharBind, 7, true);
-            drawToggleableShortcutRow("Next Character", snap.enableNextCharBind, snap.nextCharBind, 8, true);
-            drawToggleableShortcutRow("Previous Outfit", snap.enablePrevOutfitBind, snap.prevOutfitBind, 9, true);
-            drawToggleableShortcutRow("Next Outfit", snap.enableNextOutfitBind, snap.nextOutfitBind, 10, true);
-
-            if (ImGui::Button("Reset Shortcuts to Defaults")) {
-                SetRebindMode(0);
-                snap.menuBind = { VK_F2, MOD_NONE };
-                snap.cycleCameraBind = { VK_F2, MOD_LSHIFT };
-                snap.toggleIdleBind = { VK_F2, MOD_LCTRL };
-                snap.toggleHideUIBind = { VK_F2, MOD_LCTRL | MOD_LSHIFT };
-                snap.rollRandomBind = { VK_F2, MOD_LALT | MOD_LSHIFT };
-                snap.prevCharBind = { 0, MOD_NONE };
-                snap.nextCharBind = { 0, MOD_NONE };
-                snap.prevOutfitBind = { 0, MOD_NONE };
-                snap.nextOutfitBind = { 0, MOD_NONE };
-                snap.enableCycleCameraBind = true;
-                snap.enableToggleIdleBind = true;
-                snap.enableToggleHideUIBind = true;
-                snap.enableRollRandomBind = true;
-                snap.enablePrevCharBind = true;
-                snap.enableNextCharBind = true;
-                snap.enablePrevOutfitBind = true;
-                snap.enableNextOutfitBind = true;
-                resetShortcutsClicked = true;
-                changed = true;
-            }
-            ImGui::SameLine();
-            HelpMarker("Use the checkboxes to individually enable or disable each hotkey (Open Menu is always enabled). Click Clear to unbind a hotkey or Reset to restore defaults.");
-        }
-
-        // --- Collapsible Section: Updates (GitHub Releases Auto-Updater) ---
-        if (ImGui::CollapsingHeader("Updates")) {
-            const UpdateInfo& updSnap = GetCachedUpdateInfo();
-
-            ImGui::TextDisabled("Current Version: v%s", kModVersion);
-            if (kIsTestBuild) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "[TEST]");
-                if (!snap.customUpdateUrl.empty()) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("(Custom UpdateUrl)");
-                }
-            }
-
-            if (ImGui::Checkbox("Check for Updates on Launch", &snap.checkForUpdatesOnLaunch)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Automatically checks GitHub Releases on startup and opens a prompt if a newer version is available.");
-
-            if (ImGui::Checkbox("Keep Old Version Backups (.old)", &snap.keepOldBackups)) changed = true;
-            ImGui::SameLine();
-            HelpMarker("Saves your previous .asi and .ini as TekkenCustomTitleScreen_vX.Y.Z.asi.old and TekkenCustomTitleScreen_vX.Y.Z.ini.old when updating so you can manually revert if needed. Uncheck to automatically remove old backups on next launch.");
-
-            const bool workerBusy = g_updateWorkerRunning.load(std::memory_order_relaxed);
-            ImGui::BeginDisabled(workerBusy);
-            if (ImGui::Button("Check for Updates")) {
-                StartUpdateCheckAsync(true);
-            }
-            ImGui::EndDisabled();
-
-            if (updSnap.state == UpdateState::Available && !updatePopupOpen) {
-                ImGui::SameLine();
-                if (ImGui::Button("View Update")) {
-                    g_updatePopupOpen.store(true, std::memory_order_relaxed);
-                }
-            }
-
-            if (!updSnap.statusMessage.empty()) {
-                if (updSnap.state == UpdateState::Error) {
-                    ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.38f, 1.0f), "%s", updSnap.statusMessage.c_str());
-                }
-                else if (updSnap.state == UpdateState::Installed || updSnap.state == UpdateState::Available) {
-                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.45f, 1.0f), "%s", updSnap.statusMessage.c_str());
-                }
-                else {
-                    ImGui::TextDisabled("%s", updSnap.statusMessage.c_str());
-                }
-            }
-        }
-
-        // --- Footer: Profile | Credits & right-aligned Version ---
-        ImGui::Separator();
-        ImGui::TextDisabled("Profile");
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-            ImGui::BeginTooltip();
-            if (g_activeSteamId64 != 0) {
-                if (!g_activeSteamName.empty()) {
-                    ImGui::Text("Steam: %s", g_activeSteamName.c_str());
-                }
-                ImGui::Text("Steam ID: %llu", static_cast<unsigned long long>(g_activeSteamId64));
-            }
-            else {
-                ImGui::TextUnformatted("Profile: Default (no active Steam ID detected)");
-            }
-            if (!g_iniPathW.empty()) {
-                const size_t slash = g_iniPathW.find_last_of(L"\\/");
-                const std::wstring iniName = (slash != std::wstring::npos) ? g_iniPathW.substr(slash + 1) : g_iniPathW;
-                ImGui::TextDisabled("Config: %s", WideToUtf8(iniName).c_str());
-            }
-            ImGui::EndTooltip();
-        }
-        ImGui::SameLine(0.0f, 6.0f);
-        ImGui::TextDisabled("|");
-        ImGui::SameLine(0.0f, 6.0f);
-        ImGui::TextDisabled("Credits:");
-        ImGui::SameLine(0.0f, 4.0f);
-        TextLink(kAuthorName, kAuthorUrl);
-        ImGui::SameLine(0.0f, 4.0f);
-        ImGui::TextDisabled("(ASI Mod)");
-
-        // Version number in footer (far right-aligned on the same row)
-        {
-            char verText[32]{};
-            std::snprintf(verText, sizeof(verText), kIsTestBuild ? "v%s [TEST]" : "v%s", kModVersion);
-            ImGui::SameLine(0.0f, 18.0f);
-            const float minX = ImGui::GetCursorPosX();
-            const float verWidth = ImGui::CalcTextSize(verText).x;
-            const float targetX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - verWidth;
-            if (targetX > minX) {
-                ImGui::SetCursorPosX(targetX);
-            }
-            if (kIsTestBuild) {
-                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s", verText);
-            }
-            else {
-                ImGui::TextDisabled("%s", verText);
-            }
-        }
-    }
-    ImGui::End();
-
-    if (!openFlag) {
-        SetRebindMode(0);
-        g_menuOpen.store(false, std::memory_order_release);
-    }
-
-    if (changed) {
-        {
-            std::lock_guard<std::mutex> lock(g_cfgMutex);
-            // Preserve any concurrent WndProc keybind rebinds unless Reset/Clear was clicked in UI
-            if (!resetShortcutsClicked) {
-                snap.menuBind = g_cfg.menuBind;
-                snap.cycleCameraBind = g_cfg.cycleCameraBind;
-                snap.toggleIdleBind = g_cfg.toggleIdleBind;
-                snap.toggleHideUIBind = g_cfg.toggleHideUIBind;
-                snap.rollRandomBind = g_cfg.rollRandomBind;
-                snap.prevCharBind = g_cfg.prevCharBind;
-                snap.nextCharBind = g_cfg.nextCharBind;
-                snap.prevOutfitBind = g_cfg.prevOutfitBind;
-                snap.nextOutfitBind = g_cfg.nextOutfitBind;
-            }
-            g_cfg = snap;
-            SyncFastAtomicsLocked(g_cfg);
-        }
-        RequestConfigSave();
-    }
-    if (needCharRefresh) {
-        if (g_onTitleScreen.load(std::memory_order_acquire)) {
-            g_controlsLockedSwap.store(true, std::memory_order_release);
-        }
-        g_pendingRefreshCharacter.store(true, std::memory_order_release);
-    }
-    if (needCamApply) g_pendingApplyCamera.store(true, std::memory_order_release);
-}
-
-// ------------------------- Text-Input Keyboard Hooks (Blocks Game Keys ONLY While Typing) -------------------------
-
-using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
-using GetKeyStateFn = SHORT(WINAPI*)(int);
-using GetKeyboardStateFn = BOOL(WINAPI*)(PBYTE);
-
-static GetAsyncKeyStateFn oGetAsyncKeyState = nullptr;
-static GetKeyStateFn      oGetKeyState = nullptr;
-static GetKeyboardStateFn oGetKeyboardState = nullptr;
-
-static inline bool IsCallerInGameExecutable(void* retAddr) {
-    const uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
-    const uintptr_t base = g_gameImgBaseFast.load(std::memory_order_relaxed);
-    const uintptr_t end = g_gameImgEndFast.load(std::memory_order_relaxed);
-    return (base != 0 && ra >= base && ra < end);
-}
-
-static SHORT WINAPI hkGetAsyncKeyState(int vKey) {
-    if (vKey > 6 && g_imguiWantTextInput.load(std::memory_order_relaxed) &&
-        IsCallerInGameExecutable(_ReturnAddress()))
-    {
-        return 0;
-    }
-    return oGetAsyncKeyState(vKey);
-}
-
-static SHORT WINAPI hkGetKeyState(int vKey) {
-    if (vKey > 6 && g_imguiWantTextInput.load(std::memory_order_relaxed) &&
-        IsCallerInGameExecutable(_ReturnAddress()))
-    {
-        return 0;
-    }
-    return oGetKeyState(vKey);
-}
-
-static BOOL WINAPI hkGetKeyboardState(PBYTE lpKeyState) {
-    const BOOL ok = oGetKeyboardState(lpKeyState);
-    if (ok && lpKeyState && g_imguiWantTextInput.load(std::memory_order_relaxed) &&
-        IsCallerInGameExecutable(_ReturnAddress()))
-    {
-        // Zero keyboard VKs (7..255) while preserving mouse button states (0..6)
-        std::memset(lpKeyState + 7, 0, 256 - 7);
-    }
-    return ok;
-}
-
-using DIGetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(void* self, DWORD cbData, LPVOID lpvData);
-using DIGetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(void* self, DWORD cbObjectData, LPVOID rgdod, LPDWORD pdwInOut, DWORD dwFlags);
-
-static DIGetDeviceStateFn oDIGetDeviceState = nullptr;
-static DIGetDeviceDataFn  oDIGetDeviceData = nullptr;
-static std::atomic<void*> g_diKeyboardDeviceFast{ nullptr };
-
-static HRESULT STDMETHODCALLTYPE hkDIGetDeviceState(void* self, DWORD cbData, LPVOID lpvData) {
-    const HRESULT hr = oDIGetDeviceState(self, cbData, lpvData);
-    if (SUCCEEDED(hr) && cbData == 256 && lpvData) {
-        if (g_diKeyboardDeviceFast.load(std::memory_order_relaxed) != self) {
-            g_diKeyboardDeviceFast.store(self, std::memory_order_relaxed);
-        }
-        if (g_imguiWantTextInput.load(std::memory_order_relaxed)) {
-            std::memset(lpvData, 0, 256);
-        }
-    }
-    return hr;
-}
-
-static HRESULT STDMETHODCALLTYPE hkDIGetDeviceData(void* self, DWORD cbObjectData, LPVOID rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
-    const HRESULT hr = oDIGetDeviceData(self, cbObjectData, rgdod, pdwInOut, dwFlags);
-    if (SUCCEEDED(hr) && pdwInOut && *pdwInOut > 0 &&
-        g_imguiWantTextInput.load(std::memory_order_relaxed) &&
-        self == g_diKeyboardDeviceFast.load(std::memory_order_relaxed))
-    {
-        *pdwInOut = 0;
-    }
-    return hr;
-}
-
-static void InstallDirectInputKeyboardHooks() {
-    HMODULE hDInput8 = GetModuleHandleW(L"dinput8.dll");
-    if (!hDInput8) hDInput8 = LoadLibraryW(L"dinput8.dll");
-    if (!hDInput8) return;
-
-    using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, void*);
-    auto pCreate = reinterpret_cast<DirectInput8CreateFn>(GetProcAddress(hDInput8, "DirectInput8Create"));
-    if (!pCreate) return;
-
-    // IID_IDirectInput8W: {BF798031-483A-4DA2-AA99-5D64ED369700}
-    static constexpr GUID kIID_IDirectInput8W =
-    { 0xBF798031, 0x483A, 0x4DA2, { 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00 } };
-    // GUID_SysKeyboard: {6F1D2B61-D5A0-11CF-BFC7-444553540000}
-    static constexpr GUID kGUID_SysKeyboard =
-    { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
-
-    void* di8 = nullptr;
-    if (FAILED(pCreate(GetModuleHandleW(nullptr), 0x0800, kIID_IDirectInput8W, &di8, nullptr)) || !di8) {
-        return;
-    }
-
-    using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, void**, void*);
-    using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(void*);
-    void** diVtbl = *reinterpret_cast<void***>(di8);
-    void* kbdDev = nullptr;
-    int hooked = 0;
-    if (diVtbl && SUCCEEDED(reinterpret_cast<CreateDeviceFn>(diVtbl[3])(di8, kGUID_SysKeyboard, &kbdDev, nullptr)) && kbdDev) {
-        void** devVtbl = *reinterpret_cast<void***>(kbdDev);
-        if (devVtbl) {
-            void* pGetState = devVtbl[9];  // IDirectInputDevice8W::GetDeviceState
-            void* pGetData = devVtbl[10]; // IDirectInputDevice8W::GetDeviceData
-            if (pGetState && MH_CreateHook(pGetState, reinterpret_cast<void*>(&hkDIGetDeviceState), reinterpret_cast<void**>(&oDIGetDeviceState)) == MH_OK &&
-                MH_EnableHook(pGetState) == MH_OK) ++hooked;
-            if (pGetData && MH_CreateHook(pGetData, reinterpret_cast<void*>(&hkDIGetDeviceData), reinterpret_cast<void**>(&oDIGetDeviceData)) == MH_OK &&
-                MH_EnableHook(pGetData) == MH_OK) ++hooked;
-            reinterpret_cast<ReleaseFn>(devVtbl[2])(kbdDev);
-        }
-    }
-    if (diVtbl) {
-        reinterpret_cast<ReleaseFn>(diVtbl[2])(di8);
-    }
-    DebugLog("[INPUT] Installed %d/2 DirectInput8 keyboard hooks", hooked);
-}
-
-static void InstallTextInputKeyboardHooks() {
-    const uintptr_t imgBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    if (imgBase) {
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imgBase);
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(imgBase + dos->e_lfanew);
-        g_gameImgBaseFast.store(imgBase, std::memory_order_relaxed);
-        g_gameImgEndFast.store(imgBase + nt->OptionalHeader.SizeOfImage, std::memory_order_relaxed);
-    }
-
-    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-    if (hUser32) {
-        void* pAsync = reinterpret_cast<void*>(GetProcAddress(hUser32, "GetAsyncKeyState"));
-        void* pKey = reinterpret_cast<void*>(GetProcAddress(hUser32, "GetKeyState"));
-        void* pKbd = reinterpret_cast<void*>(GetProcAddress(hUser32, "GetKeyboardState"));
-
-        int hooked = 0;
-        if (pAsync && MH_CreateHook(pAsync, reinterpret_cast<void*>(&hkGetAsyncKeyState), reinterpret_cast<void**>(&oGetAsyncKeyState)) == MH_OK &&
-            MH_EnableHook(pAsync) == MH_OK) ++hooked;
-        if (pKey && MH_CreateHook(pKey, reinterpret_cast<void*>(&hkGetKeyState), reinterpret_cast<void**>(&oGetKeyState)) == MH_OK &&
-            MH_EnableHook(pKey) == MH_OK) ++hooked;
-        if (pKbd && MH_CreateHook(pKbd, reinterpret_cast<void*>(&hkGetKeyboardState), reinterpret_cast<void**>(&oGetKeyboardState)) == MH_OK &&
-            MH_EnableHook(pKbd) == MH_OK) ++hooked;
-        DebugLog("[INPUT] Installed %d/3 user32 text-input keyboard hooks (game range 0x%llX..0x%llX)",
-            hooked,
-            static_cast<unsigned long long>(g_gameImgBaseFast.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_gameImgEndFast.load(std::memory_order_relaxed)));
-    }
-
-    InstallDirectInputKeyboardHooks();
-}
+static std::atomic<WNDPROC> oWndProc{ nullptr };
 
 // ------------------------- WndProc & Hotkey Handling -------------------------
 
@@ -13879,7 +9604,7 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
         SetRebindMode(0);
     }
 
-    if (!g_shuttingDown.load(std::memory_order_acquire) && g_imguiInit.load(std::memory_order_acquire)) {
+    if (!g_shuttingDown.load(std::memory_order_acquire)) {
         // Keybind capture / hotkeys on keydown
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
             const int vk = static_cast<int>(wParam);
@@ -13891,39 +9616,22 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
                     SetRebindMode(0);
                     return 0;
                 }
-                if (!IsModifierVk(vk)) {
-                    const KeyBind nb{ vk, CaptureCurrentModifiers() };
-                    {
-                        std::lock_guard<std::mutex> lock(g_cfgMutex);
-                        if (rebind == 2)  g_cfg.menuBind = nb;
-                        else if (rebind == 3)  g_cfg.cycleCameraBind = nb;
-                        else if (rebind == 4)  g_cfg.toggleIdleBind = nb;
-                        else if (rebind == 5)  g_cfg.toggleHideUIBind = nb;
-                        else if (rebind == 6)  g_cfg.rollRandomBind = nb;
-                        else if (rebind == 7)  g_cfg.prevCharBind = nb;
-                        else if (rebind == 8)  g_cfg.nextCharBind = nb;
-                        else if (rebind == 9)  g_cfg.prevOutfitBind = nb;
-                        else if (rebind == 10) g_cfg.nextOutfitBind = nb;
-                    }
+                if (!IsModifierVk(vk) && !isRepeat) {
+                    SetShortcut(rebind, vk == VK_BACK ? KeyBind{} : KeyBind{ vk, CaptureCurrentModifiers() });
                     SetRebindMode(0);
-                    RequestConfigSave();
                     return 0;
                 }
             }
             else if (!isRepeat &&
-                !g_firstTimeSetupOpen.load(std::memory_order_relaxed) &&
-                !g_imguiWantTextInput.load(std::memory_order_relaxed) &&
                 !IsModifierVk(vk))
             {
-                KeyBind menuKb{}, cycleKb{}, idleKb{}, hideKb{}, randKb{};
+                KeyBind cycleKb{}, idleKb{}, hideKb{}, randKb{};
                 KeyBind prevCharKb{}, nextCharKb{}, prevOutKb{}, nextOutKb{};
                 bool enCycle = true, enIdle = true, enHide = true, enRand = true;
                 bool enPrevChar = true, enNextChar = true, enPrevOut = true, enNextOut = true;
-                bool showToast = true;
                 int  scopeMode = 0;
                 {
                     std::lock_guard<std::mutex> lock(g_cfgMutex);
-                    menuKb = g_cfg.menuBind;
                     cycleKb = g_cfg.cycleCameraBind;
                     idleKb = g_cfg.toggleIdleBind;
                     hideKb = g_cfg.toggleHideUIBind;
@@ -13940,13 +9648,19 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
                     enNextChar = g_cfg.enableNextCharBind;
                     enPrevOut = g_cfg.enablePrevOutfitBind;
                     enNextOut = g_cfg.enableNextOutfitBind;
-                    showToast = g_cfg.showStatusToast;
                     scopeMode = g_cfg.scopeMode;
                 }
                 const int mods = CaptureCurrentModifiers();
 
+                // Options cannot be reached while the Title Screen ignores every button, so F2 always lifts that
+                if (vk == VK_F2 && mods == MOD_NONE && OnRealTitleScreen() &&
+                    g_blockTitleInputsFast.load(std::memory_order_acquire)) {
+                    menu::Edit([](Config& c) { c.blockTitleInputs = false; });
+                    UpdateEffectiveTitleInputBlock();
+                    return 0;
+                }
+
                 const bool anyMatch =
-                    KeyBindMatches(menuKb, vk, mods) ||
                     (enCycle && KeyBindMatches(cycleKb, vk, mods)) ||
                     (enIdle && KeyBindMatches(idleKb, vk, mods)) ||
                     (enHide && KeyBindMatches(hideKb, vk, mods)) ||
@@ -13957,15 +9671,6 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
                     (enNextOut && KeyBindMatches(nextOutKb, vk, mods));
 
                 if (anyMatch && !IsAnotherModRebinding()) {
-                    // Open Menu is always enabled (e.g., F2)
-                    if (KeyBindMatches(menuKb, vk, mods)) {
-                        const bool next = !g_menuOpen.load(std::memory_order_relaxed);
-                        g_menuOpen.store(next, std::memory_order_release);
-                        if (!next) SetRebindMode(0);
-                        UpdateEffectiveTitleInputBlock();
-                        return 0;
-                    }
-
                     // Lock all other hotkeys until initial game data & Title Screen model/lighting finish loading
                     if (IsControlsLocked()) {
                         return 0;
@@ -13981,9 +9686,7 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
                             }
                             g_pendingApplyCamera.store(true, std::memory_order_release);
                             RequestConfigSave();
-                            if (showToast) {
-                                PushStatusToast(std::string("Camera Angle: ") + GetCameraDisplayLabel(nextCam));
-                            }
+                            Report(std::string("Camera Angle: ") + GetCameraDisplayLabel(nextCam));
                         }
                         return 0;
                     }
@@ -13997,9 +9700,7 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
                         }
                         SetIdleTimeoutPatchEnabled(nextIdle);
                         RequestConfigSave();
-                        if (showToast) {
-                            PushStatusToast(std::string("Keep Title Screen Up When Idle: ") + (nextIdle ? "ON" : "OFF"));
-                        }
+                        Report(std::string("Keep Title Screen Up When Idle: ") + (nextIdle ? "ON" : "OFF"));
                         return 0;
                     }
 
@@ -14013,18 +9714,14 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
                         g_hideTitleUIFast.store(nextHide, std::memory_order_release);
                         g_pendingApplyHideTitleUI.store(true, std::memory_order_release);
                         RequestConfigSave();
-                        if (showToast) {
-                            PushStatusToast(std::string("Hide Title Screen UI: ") + (nextHide ? "ON" : "OFF"));
-                        }
+                        Report(std::string("Hide Title Screen UI: ") + (nextHide ? "ON" : "OFF"));
                         return 0;
                     }
 
                     if (enRand && KeyBindMatches(randKb, vk, mods)) {
                         if (g_onTitleScreen.load(std::memory_order_acquire)) {
                             if (scopeMode == static_cast<int>(ScopeMode::FollowMainMenuSettings)) {
-                                if (showToast) {
-                                    PushStatusToast("Uncheck 'Sync with Main Menu Character Display Settings' to roll random");
-                                }
+                                Report("Set Character Source to Custom to randomize");
                             }
                             else {
                                 g_controlsLockedSwap.store(true, std::memory_order_release);
@@ -14059,43 +9756,11 @@ static LRESULT CALLBACK hkWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
         }
 
-        if (AnyOverlayUiOpen()) {
-            std::lock_guard<std::recursive_mutex> lock(g_imguiMutex);
-            ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
-            const ImGuiIO& io = ImGui::GetIO();
-            if (io.WantCaptureMouse &&
-                (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK ||
-                    msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK ||
-                    msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)) {
-                return 0;
-            }
-            // Block game keyboard messages ONLY while typing in an active text/number input box (regardless of mouse position)
-            if (io.WantTextInput &&
-                (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR ||
-                    msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP || msg == WM_DEADCHAR || msg == WM_SYSDEADCHAR)) {
-                return 0;
-            }
-            // Block Raw Input keyboard packets ONLY while typing in an input box, and mouse packets while hovering the overlay
-            if (msg == WM_INPUT && (io.WantCaptureMouse || io.WantTextInput)) {
-                UINT sz = 0;
-                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_HEADER, nullptr, &sz, sizeof(RAWINPUTHEADER)) == 0 &&
-                    sz == sizeof(RAWINPUTHEADER)) {
-                    RAWINPUTHEADER hdr{};
-                    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_HEADER, &hdr, &sz, sizeof(RAWINPUTHEADER)) == sizeof(RAWINPUTHEADER)) {
-                        if ((hdr.dwType == RIM_TYPEKEYBOARD && io.WantTextInput) ||
-                            (hdr.dwType == RIM_TYPEMOUSE && io.WantCaptureMouse)) {
-                            return 0;
-                        }
-                    }
-                }
-            }
-        }
-
         // When Block Title Screen Inputs is active (or Tekken 8 is unfocused with Ignore Unfocused Inputs),
         // block game button/key/HID inputs on the Title Screen so they don't start the game (Alt+F4 still works).
         const bool unfocusedBlock = g_ignoreUnfocusedInputsFast.load(std::memory_order_acquire) && (GetForegroundWindow() != hWnd);
         if ((g_blockTitleInputsFast.load(std::memory_order_acquire) || unfocusedBlock) &&
-            g_onTitleScreen.load(std::memory_order_acquire)) {
+            OnRealTitleScreen()) {
             if (msg == WM_SYSKEYDOWN && wParam == VK_F4) {
                 // Allow Alt+F4 to close the game normally
             }
@@ -14118,205 +9783,6 @@ static void EnsureWndProcHooked(HWND hwnd) {
     if (!hwnd || oWndProc.load(std::memory_order_acquire)) return;
     WNDPROC prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hkWndProc)));
     if (prev) oWndProc.store(prev, std::memory_order_release);
-}
-
-// ------------------------- DX12 Hooks -------------------------
-
-static void __stdcall hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT numLists, ID3D12CommandList* const* lists) {
-    if (!g_shuttingDown.load(std::memory_order_acquire) && queue && !g_cmdQueue.load(std::memory_order_acquire)) {
-        ID3D12Device* dev = g_d3dDevice.load(std::memory_order_acquire);
-        if (dev && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            ID3D12Device* qDev = nullptr;
-            if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
-                bool sameDev = (qDev == dev);
-                if (!sameDev) {
-                    IUnknown* unkA = nullptr;
-                    IUnknown* unkB = nullptr;
-                    if (SUCCEEDED(qDev->QueryInterface(IID_PPV_ARGS(&unkA))) &&
-                        SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&unkB)))) {
-                        sameDev = (unkA == unkB);
-                    }
-                    if (unkA) unkA->Release();
-                    if (unkB) unkB->Release();
-                }
-                if (sameDev) {
-                    ID3D12CommandQueue* expected = nullptr;
-                    if (g_cmdQueue.compare_exchange_strong(expected, queue, std::memory_order_release)) {
-                        queue->AddRef();
-                    }
-                }
-                qDev->Release();
-            }
-        }
-    }
-    oExecuteCommandLists(queue, numLists, lists);
-}
-
-static HRESULT __stdcall hkResizeBuffers(IDXGISwapChain3* swapChain, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
-    if (!g_shuttingDown.load(std::memory_order_acquire)) {
-        std::lock_guard<std::recursive_mutex> lock(g_dxMutex);
-        if (g_imguiInit.load(std::memory_order_acquire) && (!g_swapChain || swapChain == g_swapChain)) {
-            WaitForGpuIdle();
-            ReleaseRenderTargets();
-            g_recreateTargets = true;
-            if ((fmt != DXGI_FORMAT_UNKNOWN && g_rtvFormat != DXGI_FORMAT_UNKNOWN && fmt != g_rtvFormat) ||
-                (count != 0 && g_numFramesInFlight != 0 && count != g_numFramesInFlight)) {
-                g_reinitImGui = true;
-            }
-        }
-    }
-    return oResizeBuffers(swapChain, count, w, h, fmt, flags);
-}
-
-static HRESULT __stdcall hkPresent(IDXGISwapChain3* swapChain, UINT syncInterval, UINT flags) {
-    if ((flags & DXGI_PRESENT_TEST) != 0)
-        return oPresent(swapChain, syncInterval, flags);
-
-    HWND hwndToHook = nullptr;
-    std::string urlToOpen;
-
-    if (!g_shuttingDown.load(std::memory_order_acquire)) {
-        std::lock_guard<std::recursive_mutex> dxLock(g_dxMutex);
-
-        bool targetSwapChain = (!g_swapChain || swapChain == g_swapChain);
-        if (!targetSwapChain && g_imguiHwnd) {
-            DXGI_SWAP_CHAIN_DESC sd{};
-            if (SUCCEEDED(swapChain->GetDesc(&sd)) && sd.OutputWindow == g_imguiHwnd) {
-                WaitForGpuIdle();
-                ShutdownImGuiDX12();
-                g_initTries = 0;
-                targetSwapChain = true;
-            }
-        }
-
-        if (targetSwapChain) {
-            if (!g_d3dDevice.load(std::memory_order_acquire)) {
-                DXGI_SWAP_CHAIN_DESC desc{};
-                HWND expectedHwnd = g_unrealHwnd.load(std::memory_order_relaxed);
-                if (SUCCEEDED(swapChain->GetDesc(&desc)) && desc.OutputWindow) {
-                    bool hwndOk = (!expectedHwnd || desc.OutputWindow == expectedHwnd);
-                    if (!hwndOk && IsWindowVisible(desc.OutputWindow)) {
-                        DWORD outPid = 0;
-                        GetWindowThreadProcessId(desc.OutputWindow, &outPid);
-                        wchar_t cls[64]{};
-                        if (outPid == GetCurrentProcessId() &&
-                            GetClassNameW(desc.OutputWindow, cls, 64) > 0 &&
-                            std::wcscmp(cls, L"UnrealWindow") == 0) {
-                            g_unrealHwnd.store(desc.OutputWindow, std::memory_order_relaxed);
-                            hwndOk = true;
-                            DebugLog("[DX12] Re-synced g_unrealHwnd to live SwapChain UnrealWindow=%p", desc.OutputWindow);
-                        }
-                    }
-                    if (hwndOk) {
-                        ID3D12Device* dev = nullptr;
-                        if (SUCCEEDED(swapChain->GetDevice(IID_PPV_ARGS(&dev))) && dev) {
-                            ID3D12Device* expectedDev = nullptr;
-                            if (!g_d3dDevice.compare_exchange_strong(expectedDev, dev, std::memory_order_release))
-                                dev->Release();
-                        }
-                    }
-                }
-            }
-
-            if (g_reinitImGui && g_imguiInit.load(std::memory_order_acquire)) {
-                WaitForGpuIdle();
-                ShutdownImGuiDX12();
-                g_initTries = 0;
-            }
-
-            if (!g_imguiInit.load(std::memory_order_acquire)) {
-                if (g_d3dDevice.load(std::memory_order_acquire) && g_cmdQueue.load(std::memory_order_acquire))
-                    InitImGuiDX12(swapChain);
-            }
-            else if (g_recreateTargets) {
-                CreateRenderTargets(swapChain);
-            }
-
-            if (g_imguiInit.load(std::memory_order_acquire) && g_imguiHwnd && !oWndProc.load(std::memory_order_acquire))
-                hwndToHook = g_imguiHwnd;
-
-            ID3D12CommandQueue* queue = g_cmdQueue.load(std::memory_order_acquire);
-            if (g_imguiInit.load(std::memory_order_acquire) && queue && !g_frames.empty() && g_cmdList && g_fence && g_fenceEvent) {
-                const bool uiIdle =
-                    !g_menuOpen.load(std::memory_order_relaxed) &&
-                    !g_wasMenuOpen &&
-                    !g_firstTimeSetupOpen.load(std::memory_order_relaxed) &&
-                    !g_wasSetupOpen &&
-                    !g_updatePopupOpen.load(std::memory_order_relaxed) &&
-                    !g_wasUpdatePopupOpen &&
-                    !g_toastActive &&
-                    (g_badgeExpired || !g_showStartupBadgeFast.load(std::memory_order_relaxed)) &&
-                    (g_statusToastSeq.load(std::memory_order_acquire) == g_lastHandledToastSeq);
-
-                if (!uiIdle) {
-                    const UINT idx = swapChain->GetCurrentBackBufferIndex();
-                    if (idx < g_frames.size() && g_frames[idx].allocator && g_frames[idx].resource) {
-                        FrameCtx& frame = g_frames[idx];
-                        const UINT64 completedBefore = g_fence->GetCompletedValue();
-                        if (completedBefore != UINT64_MAX && frame.fenceValue != 0 && completedBefore < frame.fenceValue) {
-                            if (SUCCEEDED(g_fence->SetEventOnCompletion(frame.fenceValue, g_fenceEvent)))
-                                WaitForSingleObject(g_fenceEvent, 2000);
-                        }
-
-                        const UINT64 completedAfter = g_fence->GetCompletedValue();
-                        const bool gpuReady = (completedAfter != UINT64_MAX) &&
-                            (frame.fenceValue == 0 || completedAfter >= frame.fenceValue);
-
-                        bool submitted = false;
-                        {
-                            std::lock_guard<std::recursive_mutex> imguiLock(g_imguiMutex);
-                            ImGui_ImplDX12_NewFrame();
-                            ImGui_ImplWin32_NewFrame();
-                            ImGui::NewFrame();
-
-                            DrawOverlayUI();
-                            g_imguiWantTextInput.store(ImGui::GetIO().WantTextInput, std::memory_order_relaxed);
-
-                            ImGui::Render();
-                            ImDrawData* drawData = ImGui::GetDrawData();
-
-                            if (!g_pendingShellUrl.empty()) urlToOpen.swap(g_pendingShellUrl);
-
-                            if (gpuReady && drawData && drawData->CmdListsCount > 0 &&
-                                SUCCEEDED(frame.allocator->Reset()) &&
-                                SUCCEEDED(g_cmdList->Reset(frame.allocator, nullptr))) {
-                                D3D12_RESOURCE_BARRIER barrier{};
-                                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                                barrier.Transition.pResource = frame.resource;
-                                barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-
-                                g_cmdList->ResourceBarrier(1, &barrier);
-                                g_cmdList->OMSetRenderTargets(1, &frame.rtv, FALSE, nullptr);
-                                g_cmdList->SetDescriptorHeaps(1, &g_srvHeap);
-                                ImGui_ImplDX12_RenderDrawData(drawData, g_cmdList);
-
-                                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                                g_cmdList->ResourceBarrier(1, &barrier);
-                                g_cmdList->Close();
-                                submitted = true;
-                            }
-                        }
-
-                        if (submitted) {
-                            ID3D12CommandList* cmdLists[] = { g_cmdList };
-                            if (oExecuteCommandLists) oExecuteCommandLists(queue, 1, cmdLists);
-                            else queue->ExecuteCommandLists(1, cmdLists);
-
-                            const UINT64 sig = ++g_fenceValue;
-                            if (SUCCEEDED(queue->Signal(g_fence, sig))) frame.fenceValue = sig;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (hwndToHook) EnsureWndProcHooked(hwndToHook);
-    if (!urlToOpen.empty()) OpenUrlAsync(urlToOpen);
-    return oPresent(swapChain, syncInterval, flags);
 }
 
 // ------------------------- Initialization & Entrypoint -------------------------
@@ -14342,81 +9808,10 @@ static HWND FindGameWindow() {
     return ctx.visibleHwnd ? ctx.visibleHwnd : ctx.anyHwnd;
 }
 
-static bool TryInitDX12HooksOnce() {
-    HANDLE initMutex = OpenHookInitMutex();
-    bool locked = false;
-    if (initMutex) {
-        const DWORD wr = WaitForSingleObject(initMutex, 15000);
-        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) locked = true;
-        else { CloseHandle(initMutex); return false; }
-    }
-
-    WNDCLASSEXW wc{ sizeof(WNDCLASSEXW), CS_CLASSDC, DefWindowProcW, 0, 0,
-        GetModuleHandleW(nullptr), nullptr, nullptr, nullptr, nullptr, L"TK8_CSS_DummyDX12", nullptr };
-    RegisterClassExW(&wc);
-    HWND dummyHwnd = CreateWindowW(wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
-        0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
-
-    IDXGIFactory4* factory = nullptr;
-    ID3D12Device* device = nullptr;
-    ID3D12CommandQueue* queue = nullptr;
-    IDXGISwapChain* swapChain = nullptr;
-    bool ok = false;
-
-    if (dummyHwnd &&
-        SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
-        SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
-        D3D12_COMMAND_QUEUE_DESC qd{};
-        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) {
-            DXGI_SWAP_CHAIN_DESC sd{};
-            sd.BufferCount = 2;
-            sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            sd.OutputWindow = dummyHwnd;
-            sd.SampleDesc.Count = 1;
-            sd.Windowed = TRUE;
-            sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-
-            if (SUCCEEDED(factory->CreateSwapChain(queue, &sd, &swapChain))) {
-                void** qVtbl = *reinterpret_cast<void***>(queue);
-                void** sVtbl = *reinterpret_cast<void***>(swapChain);
-
-                const MH_STATUS s1 = MH_CreateHook(qVtbl[10], reinterpret_cast<void*>(&hkExecuteCommandLists), reinterpret_cast<void**>(&oExecuteCommandLists));
-                const MH_STATUS s2 = MH_CreateHook(sVtbl[8], reinterpret_cast<void*>(&hkPresent), reinterpret_cast<void**>(&oPresent));
-                const MH_STATUS s3 = MH_CreateHook(sVtbl[13], reinterpret_cast<void*>(&hkResizeBuffers), reinterpret_cast<void**>(&oResizeBuffers));
-
-                if ((s1 == MH_OK || s1 == MH_ERROR_ALREADY_CREATED) &&
-                    (s2 == MH_OK || s2 == MH_ERROR_ALREADY_CREATED) &&
-                    (s3 == MH_OK || s3 == MH_ERROR_ALREADY_CREATED)) {
-                    const MH_STATUS e1 = MH_EnableHook(qVtbl[10]);
-                    const MH_STATUS e2 = MH_EnableHook(sVtbl[8]);
-                    const MH_STATUS e3 = MH_EnableHook(sVtbl[13]);
-                    ok = ((e1 == MH_OK || e1 == MH_ERROR_ENABLED) &&
-                        (e2 == MH_OK || e2 == MH_ERROR_ENABLED) &&
-                        (e3 == MH_OK || e3 == MH_ERROR_ENABLED));
-                }
-            }
-        }
-    }
-
-    if (swapChain) swapChain->Release();
-    if (queue)     queue->Release();
-    if (device)    device->Release();
-    if (factory)   factory->Release();
-    if (dummyHwnd) DestroyWindow(dummyHwnd);
-    UnregisterClassW(wc.lpszClassName, wc.hInstance);
-
-    if (locked) ReleaseMutex(initMutex);
-    if (initMutex) CloseHandle(initMutex);
-    return ok;
-}
-
 static DWORD WINAPI MainThread(LPVOID) {
     InitFilePaths();
     ResetDebugLogFile();
     LoadConfigFromDisk();
-    LoadOverlayIni();
     CleanupStaleUpdateFilesOnLaunch();
     if (g_activeSteamId64 != 0) {
         DebugLog("[BOOT] Config loaded: TekkenCustomTitleScreen_<SteamID>.ini (per-Steam profile)");
@@ -14436,8 +9831,6 @@ static DWORD WINAPI MainThread(LPVOID) {
         DebugLog("[BOOT] MH_Initialize failed (%d)", static_cast<int>(mh));
         return 1;
     }
-
-    InstallTextInputKeyboardHooks();
 
     HWND gameHwnd = nullptr;
     while (!gameHwnd && g_running.load(std::memory_order_acquire)) {
@@ -14480,6 +9873,10 @@ static DWORD WINAPI MainThread(LPVOID) {
         return 0;
     }
 
+    // Other mods search the running code for the functions hooked below at this same moment; let them finish first
+    Sleep(3000);
+    g_gameHwndFast.store(gameHwnd, std::memory_order_release);
+
     // Attach to shared ProcessEvent bus early so we don't miss the very first Title Screen character load
     {
         HANDLE initMutex = OpenHookInitMutex();
@@ -14490,23 +9887,9 @@ static DWORD WINAPI MainThread(LPVOID) {
 
     StartSaveFolderWatcher();
 
-    // Brief settle window so other ASI mods/overlays finish early-boot DX12 init cleanly
-    Sleep(1500);
-    if (!g_running.load(std::memory_order_acquire)) return 0;
+    EnsureWndProcHooked(gameHwnd);
+    InstallMenu();
 
-    for (int attempt = 0; attempt < 30 && g_running.load(std::memory_order_acquire); ++attempt) {
-        if (TryInitDX12HooksOnce()) {
-            DebugLog("[BOOT] DX12 hooks installed on attempt %d (hwnd=%p)", attempt + 1, gameHwnd);
-            break;
-        }
-        DebugLog("[BOOT] DX12 hook attempt %d failed, retrying...", attempt + 1);
-        Sleep(500);
-    }
-
-    // Wait briefly for ImGui readiness, then run silent GitHub Releases update check if enabled
-    for (int wait = 0; wait < 100 && !g_imguiInit.load(std::memory_order_acquire) && g_running.load(std::memory_order_acquire); ++wait) {
-        Sleep(100);
-    }
     bool checkUpdatesOnLaunch = true;
     {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
@@ -14535,10 +9918,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
             SetIdleTimeoutPatchEnabled(false);
             SetTitleInputBlockPatchEnabled(false);
             SetRebindMode(0);
-            ReleaseBadgeSlot();
-            ReleaseToastSlot();
-            ReleaseSetupSlot();
-            ReleaseUpdateSlot();
             ClosePresetsFolderWatcher();
         }
     }

@@ -1,6 +1,8 @@
 # Tekken 8 Custom Title Screen (ASI)
 
-A standalone, client-side C++ `.asi` mod for **Tekken 8** (loaded via Ultimate ASI Loader) that lets you customize the Title Screen with any playable character, preset costume, personal custom slot, or shared custom slot, complete with Main Menu display syncing, 7 switchable camera angles, per-slot camera and lighting profiles, shareable presets and backups, favorites, weighted randomization, auto-cycling, a real-time Dear ImGui overlay menu, and in-game update checking.
+A standalone, client-side C++ `.asi` mod for **Tekken 8** (loaded via Ultimate ASI Loader) that lets you customize the Title Screen with any playable character, preset costume, personal custom slot, or shared custom slot, complete with Main Menu display syncing, 7 switchable camera angles, per-slot camera and lighting profiles, shareable presets and backups, favorites, weighted randomization, auto-cycling, and in-game update checking.
+
+Every setting is in the game's own menus, under **Options → Custom Title Screen**, and uses the game's own character and costume pickers, dialogs, controller input and sounds.
 
 [![Tekken 8 Custom Player Title Showcase](assets/preview.png)](https://www.youtube.com/watch?v=84HrGm_Q4KY)
 
@@ -8,7 +10,7 @@ A standalone, client-side C++ `.asi` mod for **Tekken 8** (loaded via Ultimate A
 
 ## Features
 
-All options can be configured live in-game without restarting.
+All options are in **Options → Custom Title Screen** and work without restarting. While those pages are open from the main menu, the Title Screen character, camera and lighting show behind them, so you see each change as you make it. On **Camera & Lighting** the rest of the menu fades out while a value changes.
 
 ### Title Screen Controls
 
@@ -16,15 +18,15 @@ All options can be configured live in-game without restarting.
 
 * **Hide Title Screen UI:** Hides the Title Screen logo, *Press Any Button* prompt, copyright, and version text for a clean showcase view.
 
-* **Block Title Screen Inputs:** Blocks game, controller, and mouse inputs on the Title Screen so pressing a button will not accidentally advance to the Main Menu (mod hotkeys remain active).
+* **Block Title Screen Inputs:** Blocks game, controller, and mouse inputs on the Title Screen so pressing a button will not accidentally advance to the Main Menu (shortcuts remain active). Press `F2` on the Title Screen to turn this off again.
 
 * **Ignore Inputs When Unfocused:** Prevents keypresses in other applications from triggering *Press Any Button* while Tekken 8 is running in the background. *(Enabled by default)*
 
 ### Character, Outfit & Camera Selection
 
-* **Sync with Main Menu Character Display Settings:** Automatically mirrors the character and outfit configured in *Options → Screen Settings → Main Menu Character Display Settings* right on launch (including custom slots, shared slots, and DLC characters). Uncheck to pick an independent Title Screen character and outfit while still transitioning seamlessly into the Main Menu when they match. *(Enabled by default)*
+* **Sync with Main Menu Character Display Settings:** Automatically mirrors the character and outfit configured in *Options → Screen Settings → Main Menu Character Display Settings* right on launch (including custom slots, shared slots, and DLC characters). Set **Character Source** to *Custom* to pick an independent Title Screen character and outfit while still transitioning seamlessly into the Main Menu when they match. *(Enabled by default)*
 
-* **Full Roster & Outfit Support:** Dynamically discovers all playable fighters (including DLC) and supports **Preset Costumes (`Default 01`–`04`)**, **Character Custom Slots (`Custom Slot 01`–`10`)**, and **Shared Custom Slots (`Shared Slot 01`–`30`)**. Includes live hover thumbnail previews, smooth fade transitions on outfit swaps, automatic empty-slot filtering, per-character slot memory, search and sorting (*All Alphabetical* or *Base Alpha + DLC Order*, Asc/Desc), and automatic fallback to `Default 01` if a previously saved custom/shared slot is deleted.
+* **Full Roster & Outfit Support:** Dynamically discovers all playable fighters (including DLC) and supports **Preset Costumes (`Default 01`–`04`)**, **Character Custom Slots (`Custom Slot 01`–`10`)**, and **Shared Custom Slots (`Shared Slot 01`–`30`)**. Characters and costumes are chosen in the game's own pickers. Includes smooth fade transitions on outfit swaps, automatic empty-slot filtering, per-character slot memory, and automatic fallback to `Default 01` if a previously saved custom/shared slot is deleted.
 
 * **7 Camera Angles:** Switch smoothly between **Title Screen**, **Menu Favorites**, **Menu Story**, **Menu Offline**, **Menu Online**, **Menu Customization**, and **Menu Replay**, with full character prop and lighting synchronization and seamless easing from custom Camera & Lighting sliders directly into the Main Menu.
 
@@ -33,33 +35,30 @@ All options can be configured live in-game without restarting.
 ### Camera, Lighting & Presets
 
 * **Per-Slot Camera & Lighting Settings:** Saved independently per character, per outfit slot, per camera angle (including automatic separate profiles for multi-variant Title Screen cameras such as Roger Jr.), and per Steam account:
-  * **Camera:** Height, Rotation, Distance, Horizontal, and Aperture (`0.0` Vanilla – `22.0`).
-  * **Lighting & Scene:** Light Rotation, Light Height, Light Distance, Scene Brightness (`-5.0` – `5.0`), SkyLight Intensity (`0.0` – `150.0`, Vanilla `30.0`), and Smoke Offset (`-300.0` – `300.0`).
-  * *Tip:* Right-click any slider to reset it to default, or `Ctrl + Click` to type an exact value.
+  * **Camera:** Height, Side, Distance, Rotation, and Aperture (`0.0` Vanilla – `22.0`).
+  * **Lighting & Scene:** Light Height, Light Distance, Light Rotation, Scene Brightness (`-5.0` – `5.0`), Ambient Light (`0.0` – `150.0`, Vanilla `30.0`), and Smoke Height (`-300.0` – `300.0`).
 
 * **Camera & Lighting Presets:** Copy the active profile to another camera angle, all camera angles, another outfit, or all outfits for the current character.
-  * **Presets (`TekkenCustomTitleScreen\Presets\<Character>\<Camera>\`):** Export the active setup with **Export Current** as a human-readable `.txt` file (`<Character>_<Slot>_Cam<NN>.txt`, with `_V1`/`_V2` for multi-variant Cam 00) with an overwrite confirmation prompt. The Import dropdown automatically filters to presets matching the active character and camera angle (outfit slot is not locked), includes a **Show all presets** toggle, and auto-refreshes whenever files change.
-  * **Backups (`TekkenCustomTitleScreen\Backups\<YYYY-MM-DD_HH-MM-SS>\`):** Click **Export All** to save every edited Camera & Lighting profile into a timestamped backup snapshot, and select any snapshot with **Restore Backup** (with confirmation prompt) to restore all saved profiles back to their original character, outfit slot, and camera angle.
+  * **Presets (`TekkenCustomTitleScreen\Presets\<Character>\<Camera>\`):** Export the active setup with **Export Preset** as a human-readable `.txt` file (`<Character>_<Slot>_Cam<NN>.txt`, with `_V1`/`_V2` for multi-variant Cam 00) with an overwrite confirmation prompt. **Import Preset** automatically filters to presets matching the active character and camera angle (outfit slot is not locked), **Preset Files Shown** switches to all files, and auto-refreshes whenever files change.
+  * **Backups (`TekkenCustomTitleScreen\Backups\<YYYY-MM-DD_HH-MM-SS>\`):** **Create Backup** saves every edited Camera & Lighting profile into a timestamped backup snapshot, and **Restore Backup** (with confirmation) restores all saved profiles back to their original character, outfit slot, and camera angle.
 
 ### Favorites, Randomize & Auto-Cycle
 
-* **Favorites:** Right-click any character or outfit to star it as a Favorite, pinning it to the top of dropdowns and optionally prioritizing it in the randomizer.
+* **Favorites:** Mark the current character or costume as a favorite, or add any from the **Favorites** page, and optionally prioritize them in the randomizer.
 
 * **Randomize:** Roll on launch (**Randomize on Boot**) or on demand (**Roll Random Now**) with **Blacklist / Whitelist** filters for both characters and outfits, category toggles (**Presets**, **Custom**, **Shared**), **Favorites Only** mode, **Favorites Weighting** (`1x`–`5x`), and **Randomize Camera Angle** with per-angle checkboxes. Automatically avoids re-rolling the exact outfit (or camera, when only one outfit is available) currently on screen.
 
 * **Auto-Cycle:** Automatically cycles the Title Screen every `0.5`–`30.0` minutes in **Random**, **Next Outfit**, or **Next Character** mode, pausing cleanly while a model or lighting transition is in progress.
 
-### In-Game Overlay, Notifications & Updates
+### Settings & Updates
 
-* **Real-Time ImGui Menu:** Configure all options live via a Dear ImGui overlay that opens in the top-right area by default (so it stays clear of the character's face), remembers its last dragged position, and can optionally open automatically on launch (**Show Overlay Menu on Launch**, enabled by default). Settings are saved automatically per Steam account to `TekkenCustomTitleScreen_<SteamID64>.ini` next to the `.asi` (falling back to `TekkenCustomTitleScreen.ini` if no Steam ID is detected).
+* **Saved automatically** per Steam account to `TekkenCustomTitleScreen_<SteamID64>.ini` next to the `.asi` (falling back to `TekkenCustomTitleScreen.ini` if no Steam ID is detected).
 
-* **Customizable Notifications & Shortcuts:** Includes rebindable hotkeys (with individual enable/disable checkboxes and clear buttons for every secondary hotkey), an optional startup confirmation badge that auto-stacks cleanly with other Tekken 8 ASI mods, and a status toast overlay with adjustable duration and corner or custom draggable positioning.
+* **Shortcuts:** Every shortcut can be reassigned, cleared or turned off on the **Shortcuts** page.
 
-* **Built-In Update Checker:** Checks GitHub Releases on launch (or manually via **Check for Updates** in the **Updates** section), displays a changelog prompt when a newer version is available (reopenable anytime via **View Update**), and installs the updated `.asi` in place with optional `.old` backups (`TekkenCustomTitleScreen_vX.Y.Z.asi.old` and `TekkenCustomTitleScreen_vX.Y.Z.ini.old`) to apply on next game launch.
+* **Built-In Update Checker:** Checks GitHub Releases on launch (or manually with **Check for Updates** on the **Updates** page), and installs the updated `.asi` in place with **Install Update**, with optional `.old` backups (`TekkenCustomTitleScreen_vX.Y.Z.asi.old` and `TekkenCustomTitleScreen_vX.Y.Z.ini.old`) to apply on next game launch.
 
 ## Default Controls
-
-* **Open/Close Settings Menu:** `F2` *(always enabled)*
 
 * **Cycle Camera Angle:** `L-Shift + F2`
 
@@ -71,7 +70,7 @@ All options can be configured live in-game without restarting.
 
 * **Previous / Next Character & Previous / Next Outfit:** *Unbound by default*
 
-*(Shortcuts and the **Show Overlay Menu on Launch** option can be configured during the first-time setup prompt or changed anytime inside the **Menu & Shortcuts** section of the overlay menu.)*
+*(Reassign them in **Options → Custom Title Screen → Shortcuts**.)*
 
 ## Installation
 
@@ -85,19 +84,19 @@ All options can be configured live in-game without restarting.
 
 2. Download the latest `TekkenCustomTitleScreen.asi` from the **Releases** page and place it in the same `Win64` folder (or a `scripts` / `plugins` subfolder supported by Ultimate ASI Loader).
 
-3. Launch **Tekken 8**. On first launch, follow the first-time setup prompt (shortcuts and **Show Overlay Menu on Launch**) — if enabled, the overlay menu opens automatically after **Save & Continue** and on future launches, or press your configured menu shortcut (default `F2`) anytime.
+3. Launch **Tekken 8** and open **Options → Custom Title Screen**.
 
 ## Notes
 
 * **Client-Side Only:** All Title Screen visual changes apply locally on your client only and do not modify your Tekken 8 save files.
 
-* **Default Startup State:** **Sync with Main Menu Character Display Settings**, **Keep Title Screen Up When Idle**, **Ignore Inputs When Unfocused**, and **Show Overlay Menu on Launch** are enabled by default. When you uncheck Sync on a fresh install, the manual Character and Outfit dropdowns automatically pre-fill to match your current Main Menu display character for instant tweaking without an unnecessary reload.
+* **Default Startup State:** **Sync with Main Menu Character Display Settings**, **Keep Title Screen Up When Idle**, and **Ignore Inputs When Unfocused** are enabled by default. When you turn Sync off on a fresh install, Character and Costume start out as your current Main Menu display character.
 
-* **Dynamic Roster & Save Resolution:** Playable fighters, preset outfits, thumbnails, and save-slot offsets are resolved dynamically at runtime instead of using hardcoded character lists. *(Major game updates may still require a mod update if internal game structures change.)*
+* **Dynamic Roster & Save Resolution:** Playable fighters, preset outfits, thumbnails, and save-slot offsets are resolved dynamically at runtime instead of using hardcoded character lists. The game's menu code is found by signature, never by address, so the mod normally keeps working after game updates. If a signature no longer matches, the Options entry is left out and the log names it.
 
 * **Lightweight Troubleshooting Log:** A lightweight `TekkenCustomTitleScreen.log` file is written next to the `.asi` on each launch to help diagnose issues if a game update changes anything (SteamID64 and Windows usernames are omitted from the log).
 
-* **Update Checker Network Requests:** When **Check for Updates on Launch** is enabled (default), Tekken 8 Custom Title Screen makes a single HTTPS GET request via Windows WinHTTP to `api.github.com` on startup to check for newer releases. You can disable automatic checks anytime under **Updates** in the overlay menu.
+* **Update Checker Network Requests:** When **Check for Updates on Launch** is enabled (default), Tekken 8 Custom Title Screen makes a single HTTPS GET request via Windows WinHTTP to `api.github.com` on startup to check for newer releases. You can disable automatic checks anytime on the **Updates** page.
 
 ## Uninstallation
 
@@ -107,35 +106,10 @@ All options can be configured live in-game without restarting.
 
 ## Building from Source
 
-### Prerequisites
+You only need [**Visual Studio 2022 or newer**](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload. [MinHook](https://github.com/TsudaKageyu/minhook) is included, and no generated SDK is needed.
 
-* [**Visual Studio 2022 or newer**](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (`v143` toolset, Windows 10/11 SDK, **C++20** or newer — includes standard Windows SDK import libraries such as `d3d12.lib`, `dxgi.lib`, `shell32.lib`, `winhttp.lib`, `windowscodecs.lib`, and `ole32.lib`, which are linked automatically via `#pragma comment(lib, ...)`)
-
-* [**Dumper-7**](https://github.com/Encryqed/Dumper-7) (to generate your own `CppSDK` headers for Tekken 8)
-
-### Required Third-Party Dependencies
-
-Place the following libraries in your project's include/library paths:
-
-1. [**MinHook**](https://github.com/TsudaKageyu/minhook) — API hooking (`MinHook.h` + `libMinHook.x64.lib` or source files)
-
-2. [**Dear ImGui**](https://github.com/ocornut/imgui) — Overlay UI (`imgui.h`, `imgui*.cpp`, `backends/imgui_impl_win32.*`, `backends/imgui_impl_dx12.*`)
-
-3. **Tekken 8 `CppSDK`** — Generate via Dumper-7 and place at `CppSDK/SDK/` (`Basic.hpp`, `CoreUObject_classes.hpp`, `Engine_classes.hpp`, `Polaris_classes.hpp`, plus `Basic.cpp`, `CoreUObject_functions.cpp`, `Engine_functions.cpp`, and `UMG_functions.cpp`)
-
-### Build Steps
-
-1. Create a new **Dynamic-Link Library (DLL)** project in **Visual Studio 2022 or newer** and add `dllmain.cpp` along with the required dependency source files (ImGui `.cpp` files and the 4 `CppSDK/SDK/` `.cpp` files listed above).
-
-2. Add the include and library paths for `MinHook`, `Dear ImGui` (including its `backends/` folder so `imgui_impl_win32.h` and `imgui_impl_dx12.h` resolve directly), and `CppSDK` in **Project Properties -> C/C++ -> General -> Additional Include Directories** and **Linker -> General -> Additional Library Directories** (and link `libMinHook.x64.lib` under **Linker -> Input -> Additional Dependencies**).
-
-3. Under **C/C++ -> Language**, set **C++ Language Standard** to **ISO C++20 Standard (`/std:c++20`)** (or newer), and add `/bigobj` under **C/C++ -> Command Line -> Additional Options**.
-
-4. Set the build configuration to **Release** and platform to **x64**.
-
-5. Under **Configuration Properties -> General**, verify **Configuration Type** is **Dynamic Library (.dll)** and set **Target Extension** to `.asi`.
-
-6. Press `Ctrl + Shift + B` to build `TekkenCustomTitleScreen.asi`.
+* `build.bat` builds `build\TekkenCustomTitleScreen.asi`.
+* `tests\check.bat` builds `build\check.exe`. Run it alone to test the menu pages, or with the path of `Polaris-Win64-Shipping.exe` after a game update to check every signature.
 
 ## Other Tekken 8 ASI Mods
 
@@ -146,5 +120,5 @@ Place the following libraries in your project's include/library paths:
 
 ## Credits
 
-* [**corkgp**](https://corkgp.carrd.co/) — Standalone C++ ASI mod, Title Screen character/save-slot/lighting integration, and ImGui menu *(built with AI assistance and tested in-game)*
+* [**corkgp**](https://corkgp.carrd.co/) — Standalone C++ ASI mod, Title Screen character/save-slot/lighting integration *(built with AI assistance and tested in-game)*
 * **Julle** ([Tekken Outfits](https://tekken.fit/)) — Big thank you for helping out with pre-release testing and reporting issues that would have otherwise been missed
