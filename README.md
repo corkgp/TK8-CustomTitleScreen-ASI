@@ -2,7 +2,7 @@
 
 A standalone, client-side C++ `.asi` mod for **Tekken 8** (loaded via Ultimate ASI Loader) that lets you customize the Title Screen with any playable character, preset costume, personal custom slot, or shared custom slot, complete with Main Menu display syncing, 7 switchable camera angles, per-slot camera and lighting profiles, shareable presets and backups, favorites, weighted randomization, auto-cycling, and in-game update checking.
 
-This fork has no overlay. Every setting is in the game's own menus, under **Options → Custom Title Screen**, and uses the game's own character and costume pickers, dialogs, controller input and sounds.
+Every setting is in the game's own menus, under **Options → Custom Title Screen**, and uses the game's own character and costume pickers, dialogs, controller input and sounds.
 
 [![Tekken 8 Custom Player Title Showcase](assets/preview.png)](https://www.youtube.com/watch?v=84HrGm_Q4KY)
 
